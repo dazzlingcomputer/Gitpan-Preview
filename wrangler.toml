@@ -8,6 +8,6 @@ workers_dev = true
 #   npx wrangler secret put PASSWORD
 #   npx wrangler secret put TOKEN
 [vars]
-NAME = "你的GitHub用户名"
-REPO = "gitpan-storage"
+#NAME = "你的GitHub用户名"
+#REPO = "gitpan-storage"
 # BRANCH = "main"   # 可选；不填则使用仓库默认分支
