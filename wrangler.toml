@@ -1,0 +1,13 @@
+name = "gitpan"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# 非敏感变量可以写在这里（也可以改在控制台里设置）。
+# PASSWORD 和 TOKEN 属于敏感信息，请不要写进文件，使用：
+#   npx wrangler secret put PASSWORD
+#   npx wrangler secret put TOKEN
+[vars]
+NAME = "你的GitHub用户名"
+REPO = "gitpan-storage"
+# BRANCH = "main"   # 可选；不填则使用仓库默认分支

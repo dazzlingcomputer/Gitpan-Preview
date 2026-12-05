@@ -1,0 +1,13 @@
+{
+  "name": "gitpan",
+  "version": "0.1.1-beta.1",
+  "private": true,
+  "description": "Gitpan 0.1.1(b1) - GitHub 私有仓库存储的 Cloudflare Workers 网盘",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
