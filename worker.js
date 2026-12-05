@@ -223,6 +223,18 @@ async function getHead(env) {
   }
   return { branch, commit, tree };
 }
+/**
+ * 只读场景（文件内容读取）使用的 HEAD 短缓存（4 秒）。
+ * 音频 / 视频多线程分段下载会在短时间内发起大量 Range 请求，缓存可以省掉每次请求里重复的 GitHub 引用查询。
+ * 写入（mutate）成功后会立即刷新本缓存；其他实例上的缓存过期前读不到新文件时，调用方会回退到实时查询。
+ */
+let headMemo = { t: 0, v: null };
+async function getHeadCached(env) {
+  if (headMemo.v && Date.now() - headMemo.t < 4000) return headMemo.v;
+  const v = await getHead(env);
+  headMemo = { t: Date.now(), v };
+  return v;
+}
 const RAW = { Accept: 'application/vnd.github.raw+json' };
 /**
  * 读取某个提交里的文件。Contents API 偶尔会在刚提交后短暂返回 404（复制延迟），
@@ -304,6 +316,7 @@ async function mutate(env, message, fn) {
     if (upd.ok) {
       await upd.body?.cancel();
       remember(treeCache, commit.sha, tree.sha, 50);
+      headMemo = { t: Date.now(), v: { branch: head.branch, commit: commit.sha, tree: tree.sha } };
       const oldIdx = head.commit + ':' + P_INDEX, oldSh = head.commit + ':' + P_SHARES;
       if (indexText != null) remember(fileCache, commit.sha + ':' + P_INDEX, indexText, 30);
       else if (fileCache.has(oldIdx)) remember(fileCache, commit.sha + ':' + P_INDEX, fileCache.get(oldIdx), 30);
@@ -414,34 +427,12 @@ const body = async (R) => {
 /* ============================================================================
  * 文件流式读取 / ZIP
  * ========================================================================== */
-function chunkCacheRequest(env, branch, id, i) {
-  // 缓存键只使用仓库与不可变文件分片 ID，不包含 GitHub Token。
-  const key = 'https://gitpan-internal-cache.invalid/' + encodeURIComponent(repoSlug(env)) + '/' +
-    encodeURIComponent(branch) + '/' + id + '/' + i;
-  return new Request(key);
-}
-async function fetchChunk(env, branch, id, i, ctx) {
-  const cache = typeof caches !== 'undefined' && caches.default ? caches.default : null;
-  const cacheKey = cache ? chunkCacheRequest(env, branch, id, i) : null;
-  if (cache) {
-    try { const hit = await cache.match(cacheKey); if (hit) return hit; } catch (_) {}
-  }
+async function fetchChunk(env, branch, id, i) {
   for (let a = 0; a < 3; a++) {
     const res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), {
       headers: ghHeaders(env, { Accept: 'application/vnd.github.raw+json' }),
     });
-    if (res.ok) {
-      // 同一边缘节点重复预览时直接命中缓存；写入失败不影响文件流。
-      if (cache && ctx && typeof ctx.waitUntil === 'function') {
-        try {
-          const h = new Headers(res.headers);
-          h.set('Cache-Control', 'public, max-age=86400');
-          const cached = new Response(res.clone().body, { status: 200, headers: h });
-          ctx.waitUntil(cache.put(cacheKey, cached).catch(() => {}));
-        } catch (_) {}
-      }
-      return res;
-    }
+    if (res.ok) return res;
     if (res.status >= 500 || res.status === 429 || res.status === 404) {
       await res.body?.cancel();
       await sleep(500 * (a + 1)); // 404 也重试：刚提交的内容可能尚未同步到读取节点
@@ -453,8 +444,8 @@ async function fetchChunk(env, branch, id, i, ctx) {
   throw new HttpError(502, '读取分片失败');
 }
 /** 读取分片 i 中 [from, to]（含）范围的数据 */
-async function* chunkParts(env, branch, e, i, from, to, ctx) {
-  const res = await fetchChunk(env, branch, e.id, i, ctx);
+async function* chunkParts(env, branch, e, i, from, to) {
+  const res = await fetchChunk(env, branch, e.id, i);
   const reader = res.body.getReader();
   let pos = 0;
   try {
@@ -474,37 +465,24 @@ async function* chunkParts(env, branch, e, i, from, to, ctx) {
   }
 }
 /** 把文件 [start,end] 字节顺序写入 writable。完整分片直接原生管道转发，几乎不占 CPU。 */
-async function pipeFile(env, e, start, end, writable, ctx) {
+async function pipeFile(env, e, start, end, writable) {
   try {
     const branch = await getBranch(env);
     const k = e.k;
-    const first = Math.floor(start / k), last = Math.floor(end / k);
-    const pending = new Map();
-    const windowSize = 3; // 最多并行打开 3 个 GitHub 分片读取流，避免全文件缓冲
-    const schedule = (i) => { if (i <= last && !pending.has(i)) pending.set(i, fetchChunk(env, branch, e.id, i, ctx)); };
-    for (let i = first; i <= Math.min(last, first + windowSize - 1); i++) schedule(i);
-    const writer = writable.getWriter();
-    for (let i = first; i <= last; i++) {
-      const res = await pending.get(i);
-      schedule(i + windowSize);
+    for (let i = Math.floor(start / k); i <= Math.floor(end / k); i++) {
       const cs = i * k, len = Math.min(k, e.s - cs);
       const from = Math.max(start - cs, 0), to = Math.min(end - cs, len - 1);
-      const reader = res.body.getReader();
-      let pos = 0;
-      try {
-        while (true) {
-          const part = await reader.read();
-          if (part.done) break;
-          const vs = pos, ve = pos + part.value.length; pos = ve;
-          if (ve <= from) continue;
-          if (vs > to) break;
-          const a = Math.max(from - vs, 0), b = Math.min(to + 1 - vs, part.value.length);
-          if (b > a) await writer.write(a === 0 && b === part.value.length ? part.value : part.value.subarray(a, b));
-          if (ve > to) break;
-        }
-      } finally { try { await reader.cancel(); } catch (_) {} }
+      if (from === 0 && to === len - 1) {
+        const res = await fetchChunk(env, branch, e.id, i);
+        await res.body.pipeTo(writable, { preventClose: true });
+      } else {
+        const w = writable.getWriter();
+        try {
+          for await (const part of chunkParts(env, branch, e, i, from, to)) await w.write(part);
+        } finally { w.releaseLock(); }
+      }
     }
-    await writer.close();
+    await writable.close();
   } catch (err) {
     try { await writable.abort(err); } catch (_) {}
   }
@@ -536,7 +514,7 @@ class Buf {
   bytes(a) { this.b.set(a, this.o); this.o += a.length; return this; }
 }
 /** 流式 ZIP（STORE，无压缩；支持 ZIP64，可打包超过 4GB 的文件） */
-async function* zipGen(env, branch, list, ctx) {
+async function* zipGen(env, branch, list) {
   const cd = [];
   let off = 0;
   const emit = (u8) => { off += u8.length; return u8; };
@@ -557,7 +535,7 @@ async function* zipGen(env, branch, list, ctx) {
     if (!it.dir && size > 0) {
       for (let i = 0, n = Math.ceil(size / it.e.k); i < n; i++) {
         const len = Math.min(it.e.k, size - i * it.e.k);
-        for await (const part of chunkParts(env, branch, it.e, i, 0, len - 1, ctx)) {
+        for await (const part of chunkParts(env, branch, it.e, i, 0, len - 1)) {
           crc = crc32(part, crc);
           yield emit(part);
         }
@@ -858,14 +836,18 @@ async function serveFile(R, e, dl) {
   if (/\.svg$/i.test(e.n)) h['Content-Security-Policy'] = 'sandbox';
   if (len === 0 || request.method === 'HEAD') return new Response(null, { status, headers: h });
   const { readable, writable } = new FixedLengthStream(len);
-  ctx.waitUntil(pipeFile(env, e, start, end, writable, ctx));
+  ctx.waitUntil(pipeFile(env, e, start, end, writable));
   return new Response(readable, { status, headers: h });
 }
 async function apiFile(R) {
   const id = R.url.searchParams.get('id');
   if (!validId(id)) throw new HttpError(400, '参数错误');
-  const { index } = await snapshot(R.env);
-  const e = index.items[id];
+  const find = async (cached) => {
+    const head = cached ? await getHeadCached(R.env) : await getHead(R.env);
+    return (await loadIndex(R.env, head)).items[id];
+  };
+  let e = await find(true);
+  if (!e || e.t !== 'f') e = await find(false); // 缓存可能稍旧：回退到实时查询
   if (!e || e.t !== 'f') throw new HttpError(404, '文件不存在');
   return serveFile(R, e, R.url.searchParams.has('dl'));
 }
@@ -879,7 +861,7 @@ function zipResponse(R, index, head, roots, name) {
     } else list.push({ path: prefix + e.n, e, m: e.m });
   };
   roots.forEach((r) => walk(r, ''));
-  return new Response(genToStream(zipGen(R.env, head.branch, list, R.ctx)), {
+  return new Response(genToStream(zipGen(R.env, head.branch, list)), {
     headers: {
       'Content-Type': 'application/zip',
       'Content-Disposition': "attachment; filename*=UTF-8''" + rfc5987(name + '.zip'),
@@ -987,9 +969,9 @@ async function apiShareCheck(R) {
 }
 /* ---------- 分享（公开访问） ---------- */
 const inShare = (ix, s, id) => s.items.some((r) => isUnder(ix, id, r));
-async function openShare(R, sid, need = true) {
+async function openShare(R, sid, need = true, cached = false) {
   if (!validId(sid)) throw new HttpError(404, '分享不存在或已被取消');
-  const head = await getHead(R.env);
+  const head = cached ? await getHeadCached(R.env) : await getHead(R.env);
   const [shares, index] = await Promise.all([loadShares(R.env, head), loadIndex(R.env, head)]);
   const s = shares.items[sid];
   if (!s) throw new HttpError(404, '分享不存在或已被取消');
@@ -1043,8 +1025,15 @@ function shareFileOf(R, c) {
   return e;
 }
 async function sFile(R) {
-  const c = await openShare(R, R.url.searchParams.get('s'));
-  return serveFile(R, shareFileOf(R, c), R.url.searchParams.has('dl'));
+  const sid = R.url.searchParams.get('s');
+  let e;
+  try {
+    e = shareFileOf(R, await openShare(R, sid, true, true));
+  } catch (err) {
+    if (!(err instanceof HttpError) || err.status !== 404) throw err;
+    e = shareFileOf(R, await openShare(R, sid, true, false)); // 缓存可能稍旧：回退到实时查询
+  }
+  return serveFile(R, e, R.url.searchParams.has('dl'));
 }
 async function sOffice(R) {
   const c = await openShare(R, R.url.searchParams.get('s'));
@@ -1065,15 +1054,34 @@ async function sZip(R) {
   return zipResponse(R, c.index, c.head, roots, roots.length === 1 ? roots[0].n : c.s.title);
 }
 /* ---------- 站点配置 / Logo ---------- */
+const SPLITS = [1, 2, 3, 5, 10];
+/**
+ * 站点配置（对外字段）：
+ *   title   网站标题，只作用于浏览器标签页
+ *   name    网盘名称，只作用于页面左上角 Logo 右侧（旧版本没有该字段时，沿用旧的网站标题）
+ *   logo    网站图标版本号
+ *   thumbs  是否显示缩略图（默认开启）
+ *   split   同时下载不超过该数量的文件时分别下载、不打包（默认 3；1 表示关闭）
+ */
+function siteCfg(cfg) {
+  const title = cfg.title || 'Gitpan';
+  return {
+    title,
+    name: cfg.name !== undefined ? cfg.name || 'Gitpan' : title,
+    logo: cfg.logo || 0,
+    thumbs: cfg.thumbs !== false,
+    split: SPLITS.includes(cfg.split) ? cfg.split : 3,
+  };
+}
 let pubCache = { t: 0, v: null };
 async function publicInfo(request, env, missing) {
-  const out = { version: VERSION, chunk: CHUNK, title: 'Gitpan', driveName: 'Gitpan', logo: 0, thumbnails: true, downloadLimit: 3, authed: false };
+  const out = { version: VERSION, chunk: CHUNK, ...siteCfg({}), authed: false };
   if (missing.length) return json({ ...out, setup: missing });
   out.authed = await isAuthed(request, env);
   try {
     if (Date.now() - pubCache.t > 15000) {
       const cfg = await getConfig(env, await getHead(env));
-      pubCache = { t: Date.now(), v: { title: cfg.title || 'Gitpan', driveName: cfg.driveName || cfg.title || 'Gitpan', logo: cfg.logo || 0, thumbnails: cfg.thumbnails !== false, downloadLimit: [2,3,5,10].includes(Number(cfg.downloadLimit)) ? Number(cfg.downloadLimit) : 3 } };
+      pubCache = { t: Date.now(), v: siteCfg(cfg) };
     }
     Object.assign(out, pubCache.v);
   } catch (e) {
@@ -1088,36 +1096,26 @@ async function apiConfigGet(R) {
   for (const x of Object.values(index.items)) {
     if (x.t === 'f') { files++; bytes += x.s; } else folders++;
   }
-  return json({ title: cfg.title || 'Gitpan', driveName: cfg.driveName || cfg.title || 'Gitpan', logo: cfg.logo || 0, thumbnails: cfg.thumbnails !== false, downloadLimit: [2,3,5,10].includes(Number(cfg.downloadLimit)) ? Number(cfg.downloadLimit) : 3, repo: repoSlug(R.env), branch: head.branch, chunk: CHUNK, stats: { files, folders, bytes } });
+  return json({ ...siteCfg(cfg), repo: repoSlug(R.env), branch: head.branch, chunk: CHUNK, stats: { files, folders, bytes } });
 }
+/** 部分更新：请求里带了哪些字段（title / name / thumbs / split）就只修改哪些字段 */
 async function apiConfigPut(R) {
   const b = await body(R);
-  const clean = (v, fallback) => String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 60) || fallback;
-  let result = {};
-  await mutate(R.env, '更新站点设置', async (tx) => {
+  const text = (v) => String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 60) || 'Gitpan';
+  if ('split' in b && !SPLITS.includes(Number(b.split))) throw new HttpError(400, '下载拆分数量无效');
+  const out = await mutate(R.env, '更新站点设置', async (tx) => {
     const cfg = await getConfig(R.env, tx.head);
-    if (Object.prototype.hasOwnProperty.call(b, 'title')) {
-      // 迁移旧配置：在首次单独修改标签标题前，先保留旧版左上角显示名称。
-      if (!cfg.driveName) cfg.driveName = cfg.title || 'Gitpan';
-      cfg.title = clean(b.title, 'Gitpan');
-    }
-    if (Object.prototype.hasOwnProperty.call(b, 'driveName')) cfg.driveName = clean(b.driveName, 'Gitpan');
-    if (Object.prototype.hasOwnProperty.call(b, 'thumbnails')) cfg.thumbnails = b.thumbnails !== false;
-    if (Object.prototype.hasOwnProperty.call(b, 'downloadLimit')) {
-      const n = Number(b.downloadLimit);
-      if (![2, 3, 5, 10].includes(n)) throw new HttpError(400, '单独下载数量只能设置为 2、3、5 或 10');
-      cfg.downloadLimit = n;
-    }
-    result = {
-      title: cfg.title || 'Gitpan',
-      driveName: cfg.driveName || cfg.title || 'Gitpan',
-      thumbnails: cfg.thumbnails !== false,
-      downloadLimit: [2, 3, 5, 10].includes(Number(cfg.downloadLimit)) ? Number(cfg.downloadLimit) : 3,
-    };
+    const cur = siteCfg(cfg);
+    cfg.title = 'title' in b ? text(b.title) : cur.title;
+    cfg.name = 'name' in b ? text(b.name) : cur.name; // 首次保存时固定下来，之后与网站标题互不影响
+    if ('thumbs' in b) cfg.thumbs = !!b.thumbs;
+    if ('split' in b) cfg.split = Number(b.split);
+    tx.skipIndex = true;
     tx.setConfig(cfg);
+    return siteCfg(cfg);
   });
   pubCache.t = 0;
-  return json(result);
+  return json(out);
 }
 function toB64(u8) {
   let s = '';
@@ -1128,10 +1126,10 @@ async function apiLogoPut(R) {
   const buf = new Uint8Array(await R.request.arrayBuffer());
   const type = (R.request.headers.get('content-type') || '').split(';')[0];
   if (!/^image\//.test(type)) throw new HttpError(400, '请上传图片文件');
-  if (!buf.length || buf.length > 2 * 1024 * 1024) throw new HttpError(413, 'Logo 不能超过 2MB');
+  if (!buf.length || buf.length > 2 * 1024 * 1024) throw new HttpError(413, '网站图标不能超过 2MB');
   const blob = await ghJson(R.env, 'POST', '/git/blobs', { content: toB64(buf), encoding: 'base64' });
   const v = Date.now();
-  await mutate(R.env, '更新站点 Logo', async (tx) => {
+  await mutate(R.env, '更新网站图标', async (tx) => {
     const cfg = await getConfig(R.env, tx.head);
     cfg.logo = v;
     cfg.logoType = type;
@@ -1142,7 +1140,7 @@ async function apiLogoPut(R) {
   return json({ logo: v });
 }
 async function apiLogoDelete(R) {
-  await mutate(R.env, '移除站点 Logo', async (tx) => {
+  await mutate(R.env, '移除网站图标', async (tx) => {
     const cfg = await getConfig(R.env, tx.head);
     if (!cfg.logo) return;
     delete cfg.logo;
@@ -1156,9 +1154,9 @@ async function apiLogoDelete(R) {
 async function getLogo(env) {
   const head = await getHead(env);
   const cfg = await getConfig(env, head);
-  if (!cfg.logo) throw new HttpError(404, '未设置 Logo');
+  if (!cfg.logo) throw new HttpError(404, '未设置网站图标');
   const res = await fetchFileAt(env, head, P_LOGO);
-  if (!res) throw new HttpError(404, 'Logo 文件不存在');
+  if (!res) throw new HttpError(404, '网站图标文件不存在');
   return new Response(res.body, {
     headers: {
       'Content-Type': cfg.logoType || 'image/png',
@@ -1220,6 +1218,16 @@ async function handle(request, env, ctx) {
   if (!url.pathname.startsWith('/api/')) {
     if (url.pathname === '/favicon.ico') return new Response(null, { status: 204 });
     if (method !== 'GET' && method !== 'HEAD') return json({ error: '不支持的请求方式' }, 405);
+    if (url.pathname === '/gp-sw.js') {
+      return new Response(SW_JS, {
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'Service-Worker-Allowed': '/',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     if (url.pathname.startsWith('/o/')) {
       if (missingEnv(env).length) throw new HttpError(500, '缺少环境变量');
       return officeFile({ request, env, ctx, url });
@@ -1269,6 +1277,147 @@ export default {
     }
   },
 };
+
+const SW_JS = String.raw`/* Gitpan 媒体加速（Service Worker）
+ * 拦截 <video> / <audio> 发起的 Range 请求，把它们拆成 4MB 的分段并多线程并发下载，
+ * 已下载的分段缓存在内存（LRU，最多约 96MB），向播放器按顺序流式返回，从而减少卡顿、加快起播与拖动进度。 */
+var SEG = 4 * 1024 * 1024;
+var MAXC = 96 * 1024 * 1024;
+var cache = new Map(); // 分段键 -> { p: Promise<Uint8Array>, size }
+var cbytes = 0;
+var metas = new Map(); // 文件键 -> { total, type }
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+function noop() {}
+
+self.addEventListener('install', function () { self.skipWaiting(); });
+self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', function (e) {
+  var req = e.request;
+  if (req.method !== 'GET') return;
+  var d = req.destination;
+  if (d !== 'video' && d !== 'audio') return;
+  var u = new URL(req.url);
+  if (u.origin !== self.location.origin) return;
+  if (u.pathname !== '/api/file' && u.pathname !== '/api/s/file') return;
+  if (u.searchParams.has('dl') || !u.searchParams.has('mt')) return;
+  var rg = req.headers.get('Range');
+  if (!rg) return;
+  var m = /^bytes=(\d*)-(\d*)$/.exec(rg.trim());
+  if (!m || (m[1] === '' && m[2] === '')) return;
+  e.respondWith(handle(u, m, rg).catch(function () { return fetch(req); }));
+});
+
+async function handle(u, m, rg) {
+  var threads = Math.max(1, Math.min(8, parseInt(u.searchParams.get('mt'), 10) || 4));
+  var clean = new URL(u.href);
+  clean.searchParams.delete('mt');
+  var url = clean.pathname + clean.search;
+  var key = url;
+  var meta = metas.get(key);
+  if (!meta) {
+    // 第一次访问该文件：先下载起始位置所在的分段，顺便从 Content-Range 得到文件总大小
+    var idx0 = m[1] === '' ? 0 : Math.floor(parseInt(m[1], 10) / SEG);
+    await seg(key, url, idx0);
+    meta = metas.get(key);
+    if (!meta) return fetch(url, { headers: { Range: rg }, credentials: 'same-origin' });
+  }
+  var total = meta.total, start, end;
+  if (m[1] === '') {
+    start = Math.max(0, total - parseInt(m[2], 10));
+    end = total - 1;
+  } else {
+    start = parseInt(m[1], 10);
+    end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
+  }
+  if (start >= total || start > end) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + total } });
+  var first = Math.floor(start / SEG), last = Math.floor(end / SEG);
+  var nextFetch = first, nextEmit = first, pend = {};
+  function pump() {
+    // 保持最多 threads 个分段同时处于“下载中 / 等待输出”状态
+    while (nextFetch <= last && nextFetch - nextEmit < threads) {
+      var p = seg(key, url, nextFetch);
+      p.catch(noop);
+      pend[nextFetch] = p;
+      nextFetch++;
+    }
+  }
+  var stream = new ReadableStream({
+    start: function () { pump(); },
+    pull: async function (c) {
+      if (nextEmit > last) { c.close(); return; }
+      pump();
+      var i = nextEmit, buf;
+      try { buf = await pend[i]; } catch (err) { c.error(err); return; }
+      delete pend[i];
+      nextEmit++;
+      var s = i * SEG, from = Math.max(start - s, 0), to = Math.min(end - s + 1, buf.length);
+      c.enqueue(buf.slice(from, to));
+      pump();
+      if (nextEmit > last) c.close();
+    },
+    cancel: function () { pend = {}; nextFetch = last + 1; },
+  });
+  return new Response(stream, {
+    status: 206,
+    headers: {
+      'Content-Type': meta.type,
+      'Content-Length': String(end - start + 1),
+      'Content-Range': 'bytes ' + start + '-' + end + '/' + total,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, max-age=0',
+    },
+  });
+}
+
+function seg(key, url, idx) {
+  var ck = key + '#' + idx;
+  var hit = cache.get(ck);
+  if (hit) { cache.delete(ck); cache.set(ck, hit); return hit.p; }
+  var ent = { p: null, size: 0 };
+  ent.p = load(key, url, idx).then(function (buf) {
+    ent.size = buf.length;
+    cbytes += buf.length;
+    trim();
+    return buf;
+  }, function (err) {
+    if (cache.get(ck) === ent) cache.delete(ck);
+    throw err;
+  });
+  cache.set(ck, ent);
+  return ent.p;
+}
+function trim() {
+  if (cbytes <= MAXC) return;
+  var keys = Array.from(cache.keys());
+  for (var i = 0; i < keys.length && cbytes > MAXC; i++) {
+    var v = cache.get(keys[i]);
+    if (v && v.size) { cache.delete(keys[i]); cbytes -= v.size; }
+  }
+}
+async function load(key, url, idx) {
+  var a = idx * SEG, b = a + SEG - 1, lastErr;
+  for (var t = 0; t < 3; t++) {
+    try {
+      var r = await fetch(url, { headers: { Range: 'bytes=' + a + '-' + b }, credentials: 'same-origin' });
+      if (r.status !== 206) { var er = new Error('HTTP ' + r.status); er.status = r.status; throw er; }
+      var cr = /\/(\d+)\s*$/.exec(r.headers.get('Content-Range') || '');
+      var total = cr ? parseInt(cr[1], 10) : 0;
+      if (total) {
+        if (metas.size > 100) metas.delete(metas.keys().next().value);
+        metas.set(key, { total: total, type: r.headers.get('Content-Type') || 'application/octet-stream' });
+      }
+      var buf = new Uint8Array(await r.arrayBuffer());
+      if (total && buf.length !== Math.min(SEG, total - a)) throw new Error('分段长度不符');
+      return buf;
+    } catch (err) {
+      lastErr = err;
+      if (err.status && err.status < 500 && err.status !== 429 && err.status !== 404) break;
+      await sleep(400 * (t + 1));
+    }
+  }
+  throw lastErr;
+}
+`;
 
 /* ============================================================================
  * 前端页面（单页应用，内嵌于 Worker）
@@ -1349,16 +1498,18 @@ button{cursor:pointer;border:0;background:none}
 .crumb a.cur{color:var(--text);font-weight:600;cursor:default}.crumb a.cur:hover{background:none;color:var(--text)}
 .crumb .sep{color:var(--line);display:inline-flex}.crumb .sep .ic{width:16px;height:16px;color:var(--sub);opacity:.5}
 @keyframes crumbIn{from{opacity:0;transform:translateX(-6px)}to{opacity:1;transform:none}}
-.card{background:var(--card);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;position:relative}
-.tb{display:flex;align-items:center;justify-content:space-between;padding:14px 20px 10px;gap:10px}
+.card{background:var(--card);border-radius:16px;box-shadow:var(--shadow);position:relative}
+.rows{border-radius:0 0 16px 16px;overflow:hidden}
+.tb{display:flex;align-items:center;justify-content:space-between;padding:14px 20px 10px;gap:10px;position:relative;z-index:5}
 .cnt{font-weight:600;font-size:15px}.cnt small{color:var(--sub);font-weight:400;margin-left:8px;font-size:13px}
 .sortb{display:inline-flex;align-items:center;gap:4px;color:var(--sub);padding:5px 10px;border-radius:9px;font-size:13px;transition:background .2s,color .2s}
-.sortb:hover{background:var(--tint);color:var(--acc)}
-.sortwrap{position:relative;flex:none}.sortb .ic{width:15px;height:15px;transform:rotate(180deg);transition:transform .2s}.sortwrap.open .sortb .ic{transform:rotate(0deg)}
-.sortmenu{position:absolute;right:0;top:calc(100% + 7px);min-width:150px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:5px;box-shadow:var(--shadow2);z-index:30;opacity:0;visibility:hidden;transform:translateY(-5px);transition:opacity .16s,transform .16s,visibility 0s .16s}
-.sortwrap.open .sortmenu{opacity:1;visibility:visible;transform:none;transition:opacity .16s,transform .16s}
-.sortopt{display:flex;width:100%;padding:8px 10px;border-radius:8px;text-align:left;color:var(--sub);font-size:13px;align-items:center;justify-content:space-between}
-.sortopt:hover{background:var(--tint);color:var(--acc)}.sortopt.on{color:var(--acc);font-weight:600}
+.sortb:hover,.sortw.open .sortb{background:var(--tint);color:var(--acc)}
+.sortb .ic{width:14px;height:14px;transition:transform .25s var(--ease)}.sortw.open .sortb .ic{transform:rotate(180deg)}
+.sortw{position:relative}
+.smenu{position:absolute;right:0;top:calc(100% + 6px);min-width:176px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2);padding:6px;z-index:35;opacity:0;visibility:hidden;transform:translateY(-6px) scale(.97);transform-origin:top right;transition:opacity .18s,transform .22s var(--ease),visibility 0s .22s}
+.sortw.open .smenu{opacity:1;visibility:visible;transform:none;transition:opacity .18s,transform .22s var(--ease)}
+.smi{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:8px 10px;border-radius:8px;font-size:13.5px;text-align:left;color:var(--text);transition:background .15s,color .15s}
+.smi:hover{background:var(--tint)}.smi.on{color:var(--acc);font-weight:600}.smi .ic{width:16px;height:16px}
 .hd,.row{display:grid;grid-template-columns:48px minmax(0,1fr) 110px 170px;align-items:center}
 .hd{padding:8px 12px 8px 20px;color:var(--sub);font-size:12.5px;border-bottom:1px solid var(--line);border-top:1px solid var(--line)}
 .row{padding:9px 12px 9px 20px;cursor:pointer;position:relative;transition:background .18s;border-bottom:1px solid var(--line);animation:rise .4s var(--ease) both;animation-delay:calc(var(--i,0)*22ms)}
@@ -1370,11 +1521,16 @@ button{cursor:pointer;border:0;background:none}
 .row.sel::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--acc);animation:fade .2s}
 .nm{display:flex;align-items:center;gap:12px;min-width:0}
 .nt{min-width:0}.n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
-.fi.thumb{position:relative;width:42px;height:42px;border-radius:10px;overflow:hidden;background:var(--card2)}.fi.thumb img{width:100%;height:100%;object-fit:cover;display:block}.fi.thumb .vidmark{position:absolute;right:2px;bottom:2px;width:17px;height:17px;border-radius:5px;background:rgba(0,0,0,.72);color:#fff;display:flex;align-items:center;justify-content:center}.fi.thumb .vidmark .ic{width:10px;height:10px}
 .sub,.pp{color:var(--sub);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sub{display:none}
 .sz,.tm{color:var(--sub);font-size:13px}
 .fi{width:36px;height:36px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--c,#94a3b8);background:color-mix(in srgb,var(--c,#94a3b8) 14%,transparent);transition:transform .25s var(--ease)}
 .row:hover .fi{transform:scale(1.07)}
+.row .fi{width:40px;height:40px}
+.fi{position:relative}
+.fi.th{overflow:hidden;background:var(--card2)}
+.fi.th img{width:100%;height:100%;object-fit:cover;display:block;animation:fade .3s both}
+.fi .vb{position:absolute;right:2px;bottom:2px;width:16px;height:16px;border-radius:50%;background:rgba(0,0,0,.62);color:#fff;display:flex;align-items:center;justify-content:center}
+.fi .vb .ic{width:9px;height:9px;margin-left:1px}.fi .vb svg{fill:#fff;stroke:#fff}
 .t-dir{--c:#f59e0b}.t-img{--c:#10b981}.t-txt{--c:#64748b}.t-code{--c:#6366f1}.t-video{--c:#ec4899}.t-audio{--c:#8b5cf6}.t-zip{--c:#f97316}.t-pdf{--c:#ef4444}.t-office{--c:#2563eb}.t-file{--c:#94a3b8}
 .cb{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;cursor:pointer}
 .cb input{position:absolute;opacity:0;width:0;height:0}
@@ -1477,8 +1633,25 @@ button{cursor:pointer;border:0;background:none}
 .setv{position:fixed;inset:0;z-index:150;background:var(--bg);overflow:auto;opacity:0;transform:translateY(28px);transition:opacity .3s,transform .45s var(--ease);padding-bottom:70px}
 .setv.show{opacity:1;transform:none}
 .sin{max-width:720px;margin:0 auto;padding:calc(10px + env(safe-area-inset-top)) 16px 40px}
-.sh{display:flex;align-items:center;gap:6px;height:56px;margin-bottom:6px}.sh h2{font-size:20px}.sh .setsearch{margin-left:auto;width:min(260px,48%);height:36px}
+.sh{display:flex;align-items:center;gap:6px;height:56px;margin-bottom:6px}.sh h2{font-size:20px}
 .sh .ib .ic{transform:rotate(180deg)}
+.sh h2{white-space:nowrap}
+.sh .ssb{margin-left:auto;display:flex;align-items:center;gap:6px;height:38px;padding:0 8px 0 12px;background:var(--card);border:1px solid var(--line);border-radius:20px;color:var(--sub);width:min(250px,56%);cursor:text;transition:border-color .2s,box-shadow .2s}
+.ssb:focus-within{border-color:var(--acc);box-shadow:0 0 0 4px var(--tint)}
+.ssb .ic{width:17px;height:17px}
+.ssb input{flex:1;min-width:0;border:0;background:none;outline:0;height:100%;color:var(--text)}
+.sw{position:relative;width:48px;height:28px;border-radius:14px;background:var(--line);flex:none;transition:background .25s}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:transform .28s var(--ease)}
+.sw.on{background:var(--acc)}.sw.on::after{transform:translateX(20px)}
+.crop{display:flex;flex-direction:column;gap:12px;align-items:stretch}
+.crop-cv{width:min(320px,100%);aspect-ratio:1;display:block;margin:0 auto;border-radius:14px;touch-action:none;cursor:grab;background:#10141b;user-select:none;-webkit-user-select:none}
+.crop-cv.grab{cursor:grabbing}
+.cr-hint{text-align:center;color:var(--sub);font-size:12.5px}
+.cr-row{display:flex;align-items:center;gap:10px}
+.cr-row .cl{width:34px;color:var(--sub);font-size:13px;flex:none}
+.cr-row input[type=range]{flex:1;min-width:0;accent-color:var(--acc)}
+.cr-row .cv{width:46px;text-align:right;font-size:12.5px;color:var(--sub);font-variant-numeric:tabular-nums;flex:none}
+.cr-btns{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}.cr-btns .btn{padding:0 14px;height:36px}
 .sc{background:var(--card);border-radius:16px;box-shadow:var(--shadow);padding:6px 20px;margin-bottom:16px;animation:rise .45s var(--ease) both;animation-delay:calc(var(--i,0)*60ms)}
 .sc h3{font-size:13px;color:var(--sub);font-weight:600;padding:14px 0 4px}
 .sr{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
@@ -1486,8 +1659,7 @@ button{cursor:pointer;border:0;background:none}
 .sr>label,.sr>.sl{font-weight:500}.sr small{display:block;color:var(--sub);font-weight:400;font-size:12.5px;margin-top:2px}
 .sr .inp{width:min(300px,100%)}
 .sr .logo{width:56px;height:56px}
-.sr .acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sr[hidden],.sc[hidden]{display:none!important}
-.crop-stage{width:260px;height:260px;max-width:72vw;max-height:72vw;border-radius:50%;overflow:hidden;background:repeating-conic-gradient(var(--card2) 0 25%,var(--card) 0 50%) 50%/18px 18px;border:2px solid var(--acc);touch-action:none;cursor:grab;margin:12px auto;box-shadow:0 0 0 5px var(--tint)}.crop-stage:active{cursor:grabbing}.crop-stage canvas{width:100%;height:100%;display:block}.crop-controls{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}.crop-controls input[type=range]{width:min(220px,55vw)}.sethead{display:flex;align-items:center;width:100%;gap:12px}.sethead .setsearch{margin-left:auto}
+.sr .acts{display:flex;gap:8px;align-items:center}
 .seg{display:inline-flex;background:var(--card2);border:1px solid var(--line);border-radius:11px;padding:3px}
 .seg button{padding:6px 16px;border-radius:8px;color:var(--sub);transition:background .2s,color .2s,box-shadow .2s}
 .seg button.on{background:var(--card);color:var(--acc);box-shadow:0 1px 4px rgba(20,30,60,.15);font-weight:600}
@@ -1531,7 +1703,8 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
   .ub{top:64px;right:12px}
   .pv{border-radius:14px}.mask.pvm{padding:0}.pv{height:100%;border-radius:0}
   .nav{width:38px;height:38px;margin-top:-19px}.nav.l{left:8px}.nav.r{right:8px}
-  .sc{padding:4px 16px}.fab{width:46px;height:46px}.fabs{width:46px}.sh{gap:4px}.sh .setsearch{width:min(190px,54vw);height:34px;font-size:13px;padding:0 10px}
+  .sc{padding:4px 16px}.fab{width:46px;height:46px}.fabs{width:46px}
+  .sh .ssb{width:min(190px,54%)}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important;transition-delay:0s!important}}
 </style>
@@ -1584,6 +1757,9 @@ var IC = {
   refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   branch: '<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
   alert: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
+  chevdown: '<path d="m6 9 6 6 6-6"/>',
+  rotcw: '<path d="M21 2v6h-6"/><path d="M21 13a9 9 0 1 1-3-7.7L21 8"/>',
+  rotccw: '<path d="M3 2v6h6"/><path d="M3 13a9 9 0 1 0 3-7.7L3 8"/>',
   inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>'
 };
 function icon(n, cls) {
@@ -1662,7 +1838,8 @@ async function copyText(s) {
   toast(ok ? '已复制' : '复制失败，请手动复制', ok ? 'ok' : 'err');
 }
 /* ================= 全局状态 ================= */
-var S = { cfg: { title: 'Gitpan', driveName: 'Gitpan', logo: 0, thumbnails: true, downloadLimit: 3 }, dir: 'root', path: [], items: [], sel: new Set(), mode: 'dir', q: '', rows: {}, ready: false, share: null, sort: parseInt(ls('gp_sort') || '0', 10) || 0 };
+var SPLITS = [1, 2, 3, 5, 10];
+var S = { cfg: { title: 'Gitpan', name: 'Gitpan', logo: 0, thumbs: true, split: 3 }, dir: 'root', path: [], items: [], sel: new Set(), mode: 'dir', q: '', rows: {}, ready: false, share: null, sort: parseInt(ls('gp_sort') || '0', 10) || 0 };
 var UI = {};
 var MASKS = [];
 /* ================= 主题 ================= */
@@ -1727,6 +1904,7 @@ function openMask(cls) {
 }
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') {
+    if (UI.sortWrap && UI.sortWrap.classList.contains('open')) { closeSort(); e.preventDefault(); return; }
     var m = MASKS[MASKS.length - 1];
     if (m) { m.esc ? m.esc() : m.close(); e.preventDefault(); }
   }
@@ -1809,9 +1987,9 @@ function logoNode(cls) {
   return d;
 }
 function setMeta() {
-  document.title = S.cfg.title || 'Gitpan';
+  document.title = S.cfg.title;
   var f = $('#favicon');
-  if (f) f.href = S.cfg.logo ? ('/api/logo?v=' + S.cfg.logo) : "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%233b82f6'/%3E%3Cpath d='M12 9v11M20 12a8 8 0 0 1-8 8' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='20' cy='11' r='2.6' fill='white'/%3E%3Ccircle cx='12' cy='21' r='2.6' fill='white'/%3E%3C/svg%3E";
+  if (f && S.cfg.logo) f.href = '/api/logo?v=' + S.cfg.logo;
 }
 function showSetup(list) {
   $('#app').innerHTML = '';
@@ -1822,12 +2000,12 @@ function showSetup(list) {
 }
 function showLogin() {
   if (UI.uploading) { U.tasks.forEach(function (t) { cancelTask(t, true); }); }
-  closeAll(); S.ready = false; document.title = S.cfg.title || 'Gitpan';
+  closeAll(); S.ready = false; document.title = S.cfg.title;
   var app = $('#app'); app.innerHTML = ''; UI = {};
   var pw = el('input', { class: 'inp', type: 'password', placeholder: '请输入访问密码', autocomplete: 'current-password', autofocus: true });
   var err = el('div', { class: 'lerr' });
   var btn = el('button', { class: 'btn pri block', type: 'submit', text: '进入网盘' });
-  var card = el('form', { class: 'lcard' }, logoNode(), el('h1', { text: S.cfg.driveName || S.cfg.title }), el('div', { class: 'lsub', text: '请输入密码以访问你的文件' }), pw, err, btn);
+  var card = el('form', { class: 'lcard' }, logoNode(), el('h1', { text: S.cfg.name }), el('div', { class: 'lsub', text: '请输入密码以访问你的文件' }), pw, err, btn);
   card.addEventListener('submit', async function (e) {
     e.preventDefault();
     if (!pw.value) return;
@@ -1860,13 +2038,9 @@ function fab(ic, tip, fn, cls, d) { return el('button', { class: 'fab ' + (cls |
 /* 文件列表卡片（主界面与分享页共用） */
 function buildCard() {
   UI.cnt = el('div', { class: 'cnt' });
-  UI.sortBtn = el('button', { class: 'sortb', 'aria-haspopup': 'true', 'aria-expanded': 'false', onclick: function (e) { e.stopPropagation(); var open = UI.sortWrap.classList.toggle('open'); UI.sortBtn.setAttribute('aria-expanded', open ? 'true' : 'false'); } });
-  UI.sortMenu = el('div', { class: 'sortmenu', role: 'menu' });
-  SORTS.forEach(function (o, i) {
-    var b = el('button', { class: 'sortopt', role: 'menuitem', text: o[2], onclick: function () { S.sort = i; ls('gp_sort', S.sort); UI.sortWrap.classList.remove('open'); UI.sortBtn.setAttribute('aria-expanded', 'false'); renderList(true); } });
-    UI.sortMenu.appendChild(b);
-  });
-  UI.sortWrap = el('div', { class: 'sortwrap' }, UI.sortBtn, UI.sortMenu);
+  UI.sortBtn = el('button', { class: 'sortb', type: 'button', 'aria-haspopup': 'listbox', onclick: function (e) { e.stopPropagation(); UI.sortWrap.classList.toggle('open'); } });
+  UI.sortMenu = el('div', { class: 'smenu', role: 'listbox' });
+  UI.sortWrap = el('div', { class: 'sortw' }, UI.sortBtn, UI.sortMenu);
   UI.all = el('input', { type: 'checkbox', 'aria-label': '全选' });
   UI.all.onchange = function () { if (UI.all.checked) S.items.forEach(function (x) { S.sel.add(x.id); }); else S.sel.clear(); syncSel(); };
   UI.rows = el('div', { class: 'rows' });
@@ -1913,7 +2087,7 @@ function startApp() {
 }
 function renderBrand() {
   var n = logoNode(); UI.logo.replaceWith(n); UI.logo = n;
-  UI.title.textContent = S.cfg.driveName || S.cfg.title; setMeta();
+  UI.title.textContent = S.cfg.name; setMeta();
 }
 /* ---------- 加载目录 ---------- */
 async function load(dir) {
@@ -1948,121 +2122,21 @@ async function doSearch(q) {
   } catch (e) { toast(e.message, 'err'); } finally { bar(false); }
 }
 /* ---------- 渲染 ---------- */
-var THUMB_CACHE = new Map(), thumbPending = [], thumbActive = 0;
-function queueThumbnail(fn) {
-  return new Promise(function (resolve) {
-    thumbPending.push(function () { Promise.resolve().then(fn).then(resolve).catch(function () { resolve(null); }).finally(function () { thumbActive--; runThumbQueue(); }); });
-    runThumbQueue();
+var SORTS = [['name', 1, '名称 ↑', '名称（A → Z）'], ['name', -1, '名称 ↓', '名称（Z → A）'], ['time', -1, '时间 ↓', '修改时间（新 → 旧）'], ['time', 1, '时间 ↑', '修改时间（旧 → 新）'], ['size', -1, '大小 ↓', '大小（大 → 小）'], ['size', 1, '大小 ↑', '大小（小 → 大）']];
+function closeSort() { if (UI.sortWrap) UI.sortWrap.classList.remove('open'); }
+document.addEventListener('click', function (e) { if (UI.sortWrap && !UI.sortWrap.contains(e.target)) closeSort(); });
+function paintSort() {
+  UI.sortBtn.innerHTML = '';
+  UI.sortBtn.appendChild(document.createTextNode('排序：' + SORTS[S.sort][2]));
+  UI.sortBtn.appendChild(icon('chevdown'));
+  UI.sortMenu.innerHTML = '';
+  SORTS.forEach(function (s, i) {
+    UI.sortMenu.appendChild(el('button', {
+      class: 'smi' + (i === S.sort ? ' on' : ''), type: 'button', role: 'option', 'aria-selected': i === S.sort ? 'true' : 'false',
+      onclick: function (e) { e.stopPropagation(); S.sort = i; ls('gp_sort', i); closeSort(); renderList(true); }
+    }, el('span', { text: s[3] }), i === S.sort ? icon('check') : null));
   });
 }
-function runThumbQueue() {
-  while (thumbActive < 2 && thumbPending.length) { var job = thumbPending.shift(); thumbActive++; job(); }
-}
-function loadThumbnail(it, typ, node) {
-  var cached = THUMB_CACHE.get(it.id);
-  if (cached) { applyThumb(node, cached, typ); return; }
-  if (typ === 'img') {
-    var image = new Image(); image.onload = function () { THUMB_CACHE.set(it.id, image.src); applyThumb(node, image.src, typ); };
-    image.onerror = function () { node.classList.remove('thumb'); };
-    image.src = fileURL(it.id, false); return;
-  }
-  queueThumbnail(function () { return typ === 'video' ? captureVideoThumb(it) : extractAudioCover(it); }).then(function (url) {
-    if (url) { THUMB_CACHE.set(it.id, url); applyThumb(node, url, typ); }
-    else if (node.isConnected) node.classList.remove('thumb');
-  });
-}
-function applyThumb(node, src, typ) {
-  if (!node || !node.isConnected) return;
-  var old = node.querySelector('img'); if (old) old.remove();
-  var im = el('img', { alt: '', loading: 'lazy' }); im.src = src; node.insertBefore(im, node.firstChild);
-  if (typ === 'video') { node.classList.add('thumb'); }
-}
-function captureVideoThumb(it) {
-  return new Promise(function (resolve) {
-    var v = document.createElement('video'), done = false, timer = setTimeout(finish, 9000);
-    v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.src = fileURL(it.id, false);
-    function finish(url) { if (done) return; done = true; clearTimeout(timer); v.removeAttribute('src'); v.load(); resolve(url || null); }
-    v.addEventListener('error', function () { finish(null); }, { once: true });
-    v.addEventListener('loadeddata', function () {
-      try { if (v.duration > 0.2) v.currentTime = Math.min(0.15, v.duration / 10); else draw(); } catch (_) { draw(); }
-    }, { once: true });
-    function draw() {
-      try {
-        var c = document.createElement('canvas'); c.width = c.height = 160;
-        var ctx = c.getContext('2d'); var scale = Math.max(160 / v.videoWidth, 160 / v.videoHeight);
-        var w = v.videoWidth * scale, h = v.videoHeight * scale;
-        ctx.drawImage(v, (160 - w) / 2, (160 - h) / 2, w, h);
-        finish(c.toDataURL('image/jpeg', 0.76));
-      } catch (_) { finish(null); }
-    }
-    v.addEventListener('seeked', draw, { once: true });
-    v.addEventListener('loadeddata', function () { setTimeout(function () { if (!done && v.readyState >= 2 && v.currentTime === 0) draw(); }, 1200); }, { once: true });
-  });
-}
-function bytesToDataUrl(bytes, mime) {
-  if (!bytes || !bytes.length) return null;
-  var blob = new Blob([bytes], { type: mime || 'image/jpeg' });
-  return URL.createObjectURL(blob);
-}
-function findAudioCover(buf) {
-  var a = new Uint8Array(buf), view = new DataView(buf), n = a.length;
-  function synchsafe(p) { return ((a[p] & 127) << 21) | ((a[p + 1] & 127) << 14) | ((a[p + 2] & 127) << 7) | (a[p + 3] & 127); }
-  // MP3 / ID3v2 APIC
-  if (n > 10 && a[0] === 73 && a[1] === 68 && a[2] === 51) {
-    var ver = a[3], end = Math.min(n, 10 + synchsafe(6)), pos = 10;
-    while (pos + 10 <= end) {
-      var id = String.fromCharCode(a[pos], a[pos + 1], a[pos + 2], a[pos + 3]);
-      if (!id.trim() || id === '\0\0\0\0') break;
-      var len = ver === 4 ? synchsafe(pos + 4) : view.getUint32(pos + 4, false), start = pos + 10, stop = Math.min(end, start + len);
-      if (id === 'APIC' && stop > start + 5) {
-        var q = start + 1; while (q < stop && a[q] !== 0) q++;
-        var mime = new TextDecoder().decode(a.subarray(start + 1, q)) || 'image/jpeg'; q += 2; // MIME terminator + picture type
-        var encType = a[start];
-        if (encType === 1 || encType === 2) { while (q + 1 < stop && !(a[q] === 0 && a[q + 1] === 0)) q += 2; q += 2; }
-        else { while (q < stop && a[q] !== 0) q++; q++; }
-        if (q < stop) return { bytes: a.slice(q, stop), mime: mime };
-      }
-      if (!len) break; pos = stop;
-    }
-  }
-  // FLAC PICTURE metadata block
-  if (n > 42 && a[0] === 102 && a[1] === 76 && a[2] === 97 && a[3] === 67) {
-    var p = 4, last = false;
-    while (!last && p + 4 <= n) {
-      var h = a[p++]; last = !!(h & 128); var type = h & 127, size = (a[p] << 16) | (a[p + 1] << 8) | a[p + 2]; p += 3;
-      var stop = Math.min(n, p + size);
-      if (type === 6 && p + 32 < stop) {
-        var q2 = p + 4, ml = view.getUint32(q2, false); q2 += 4 + ml;
-        var dl = view.getUint32(q2, false); q2 += 4 + dl + 16;
-        if (q2 + 4 <= stop) { var il = view.getUint32(q2, false); q2 += 4; if (il > 0 && q2 + il <= stop) return { bytes: a.slice(q2, q2 + il), mime: 'image/jpeg' }; }
-      }
-      p = stop;
-    }
-  }
-  // MP4 / M4A covr/data atom
-  for (var i = 4; i + 16 < n; i++) {
-    if (a[i] === 99 && a[i + 1] === 111 && a[i + 2] === 118 && a[i + 3] === 114) {
-      for (var j = i + 4; j + 16 < n && j < i + 128; j++) {
-        if (a[j] === 100 && a[j + 1] === 97 && a[j + 2] === 116 && a[j + 3] === 97) {
-          var atomSize = view.getUint32(j - 4, false), dataStart = j + 12, dataEnd = Math.min(n, j - 4 + atomSize);
-          if (atomSize > 16 && dataEnd > dataStart) return { bytes: a.slice(dataStart, dataEnd), mime: 'image/jpeg' };
-        }
-      }
-    }
-  }
-  return null;
-}
-async function extractAudioCover(it) {
-  try {
-    var r = await fetch(fileURL(it.id, false), { headers: { Range: 'bytes=0-4194303' } });
-    if (!r.ok) return null;
-    var found = findAudioCover(await r.arrayBuffer());
-    return found ? bytesToDataUrl(found.bytes, found.mime) : null;
-  } catch (_) { return null; }
-}
-
-var SORTS = [['name', 1, '名称 ↑'], ['name', -1, '名称 ↓'], ['time', -1, '时间 ↓'], ['time', 1, '时间 ↑'], ['size', -1, '大小 ↓'], ['size', 1, '大小 ↑']];
-document.addEventListener('click', function () { if (UI.sortWrap) { UI.sortWrap.classList.remove('open'); UI.sortBtn.setAttribute('aria-expanded', 'false'); } });
 function sorted() {
   var s = SORTS[S.sort] || SORTS[0], k = s[0], d = s[1];
   return S.items.slice().sort(function (a, b) {
@@ -2098,32 +2172,30 @@ function renderList(anim) {
   UI.rows.className = 'rows' + (anim ? '' : ' noanim');
   UI.rows.innerHTML = '';
   S.rows = {};
-  UI.sortBtn.innerHTML = ''; UI.sortBtn.appendChild(document.createTextNode('排序：' + SORTS[S.sort][2])); UI.sortBtn.appendChild(icon('chevup'));
+  paintSort();
   if (!items.length) {
     UI.rows.appendChild(el('div', { class: 'empty' }, icon('inbox'), el('div', { text: S.mode === 'search' ? '没有找到匹配的文件' : '这个文件夹是空的' }),
       (S.mode === 'search' || S.share) ? null : el('div', { style: 'font-size:13px;margin-top:4px', text: '点击右下角的按钮上传文件，或把文件拖到这里' })));
     return;
   }
+  var thumbs = [];
   items.forEach(function (it, i) {
     var typ = it.t === 'd' ? 'dir' : ftype(it.n);
+    var fi = el('span', { class: 'fi t-' + typ }, icon(ICO[typ]));
+    if (it.t === 'f' && it.s > 0 && (typ === 'img' || typ === 'video' || typ === 'audio')) thumbs.push({ fi: fi, it: it });
     var inp = el('input', { type: 'checkbox', 'aria-label': '选择 ' + it.n });
     inp.checked = S.sel.has(it.id);
     inp.onchange = function () { if (inp.checked) S.sel.add(it.id); else S.sel.delete(it.id); syncSel(); };
     var cb = el('label', { class: 'cb', onclick: function (e) { e.stopPropagation(); } }, inp, el('span', { class: 'bx' }, icon('check')));
     var sub = S.mode === 'search' ? it.pp : ((it.t === 'd' ? '' : fmtSize(it.s) + ' · ') + fmtTime(it.m));
-    var fileIcon = el('span', { class: 'fi t-' + typ }, icon(ICO[typ]));
-    if (S.cfg.thumbnails !== false && it.t === 'f' && ['img', 'video', 'audio'].includes(typ)) {
-      fileIcon.classList.add('thumb');
-      if (typ === 'video') fileIcon.appendChild(el('span', { class: 'vidmark' }, icon('play')));
-      loadThumbnail(it, typ, fileIcon);
-    }
     var row = el('div', { class: 'row', style: '--i:' + Math.min(i, 14), onclick: function () { openItem(it); } }, cb,
-      el('div', { class: 'nm' }, fileIcon,
+      el('div', { class: 'nm' }, fi,
         el('div', { class: 'nt' }, el('div', { class: 'n', text: it.n, title: it.n }), el('div', { class: 'sub', text: sub }), S.mode === 'search' ? el('div', { class: 'pp', text: it.pp }) : null)),
       el('div', { class: 'sz', text: it.t === 'd' ? '—' : fmtSize(it.s) }), el('div', { class: 'tm', text: fmtTime(it.m) }));
     S.rows[it.id] = { row: row, inp: inp };
     UI.rows.appendChild(row);
   });
+  thumbWatch(thumbs);
 }
 function syncSel() {
   var n = S.sel.size, total = S.items.length;
@@ -2167,16 +2239,14 @@ async function moveCopy(kind, title, okText, doing, done) {
 }
 function doDownload(items) {
   if (!items.length) { toast('没有可下载的内容', 'err'); return; }
-  var limit = [2, 3, 5, 10].includes(Number(S.cfg.downloadLimit)) ? Number(S.cfg.downloadLimit) : 3;
-  var onlyFiles = items.every(function (x) { return x.t === 'f'; });
-  if (onlyFiles && items.length <= limit) {
-    // 将多个独立文件拆成浏览器自己的下载任务；间隔触发以兼容浏览器下载队列。
-    items.forEach(function (it, i) { if (i === 0) download(fileURL(it.id, true)); else setTimeout(function () { download(fileURL(it.id, true)); }, i * 320); });
-    toast(items.length === 1 ? '已开始下载' : '已创建 ' + items.length + ' 个独立下载任务，请留意浏览器下载列表', 'ok', 3200);
-  } else {
-    download(zipURL(items.map(function (x) { return x.id; }).join(',')));
-    toast('已开始打包下载，请留意浏览器下载列表', 'ok', 3200);
-  }
+  var allFiles = items.every(function (x) { return x.t === 'f'; });
+  var limit = SPLITS.indexOf(S.cfg.split) >= 0 ? S.cfg.split : 3;
+  if (items.length === 1 && allFiles) download(fileURL(items[0].id, true));
+  else if (allFiles && items.length <= limit) {
+    // 数量不超过设置值：分别创建多个下载任务，不打包（间隔创建，避免被浏览器合并或拦截）
+    items.forEach(function (x, i) { setTimeout(function () { download(fileURL(x.id, true)); }, i * 400); });
+    toast('已创建 ' + items.length + ' 个下载任务，请留意浏览器下载列表', 'ok', 3200);
+  } else { download(zipURL(items.map(function (x) { return x.id; }).join(','))); toast('已开始打包下载，请留意浏览器下载列表', 'ok', 3200); }
 }
 function opDownload() { doDownload(selItems()); }
 /* 删除前检测所选项目是否处于分享中；失败时返回空数组，不影响正常删除 */
@@ -2597,6 +2667,7 @@ async function uploadFile(t) {
     if (t.fail) throw t.fail;
     t.finishing = true; paintTask(t);
     await api('upload/finish', { json: { id: t.id, parent: parent, name: t.name, size: t.size, shas: shas } });
+    thumbFromFile(t.id, t.name, t.file);
     t.status = 'ok'; t.loaded = t.size; t.file = null;
   } catch (e) {
     if (t.userCancel) {
@@ -2648,16 +2719,311 @@ async function collectDrop(items) {
   for (var k = 0; k < entries.length; k++) await walk(entries[k], []);
   return out;
 }
-function savedMediaVolume() {
-  var v = parseFloat(ls('gp_media_volume'));
-  return isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+/* ================= 缩略图 =================
+ * 在浏览器里生成：图片缩放、视频取第一帧、音频读取内嵌封面（mp3 / flac / m4a）。
+ * 生成结果缓存在本设备的 IndexedDB 中（文件 ID 不会变化内容，因此长期有效），只为进入可视区域的条目生成。 */
+var THUMB_SIZE = 128;
+var THUMB_MAX_IMG = 25 * 1024 * 1024; // 超过此大小的图片不生成缩略图（避免下载过多数据）
+var THUMB_URLS = {}; // 文件ID -> blob: 地址（'' 表示该文件没有缩略图）
+var THUMB_FAIL = {}; // 本次访问中临时失败的文件ID，避免反复重试
+var TH = { io: null, q: [], run: 0, max: 3 };
+var TDB = null;
+function tdb() {
+  if (!TDB) TDB = new Promise(function (res) {
+    try {
+      var r = indexedDB.open('gitpan-thumbs', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('t'); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { res(null); };
+    } catch (e) { res(null); }
+  });
+  return TDB;
 }
-function rememberMediaVolume(media) {
-  media.volume = savedMediaVolume();
-  media.addEventListener('volumechange', function () { ls('gp_media_volume', String(media.volume)); });
-  return media;
+function tReq(mode, fn) {
+  return tdb().then(function (db) {
+    if (!db) return undefined;
+    return new Promise(function (res) {
+      try {
+        var tx = db.transaction('t', mode), rq = fn(tx.objectStore('t'));
+        tx.oncomplete = function () { res(rq && rq.result); };
+        tx.onerror = tx.onabort = function () { res(undefined); };
+      } catch (e) { res(undefined); }
+    });
+  });
+}
+function tGet(id) { return tReq('readonly', function (st) { return st.get(id); }); }
+function tPut(id, val) { return tReq('readwrite', function (st) { return st.put(val, id); }); }
+function tClear() { return tReq('readwrite', function (st) { return st.clear(); }); }
+function thumbReset() {
+  Object.keys(THUMB_URLS).forEach(function (k) { if (THUMB_URLS[k]) URL.revokeObjectURL(THUMB_URLS[k]); });
+  THUMB_URLS = {}; THUMB_FAIL = {};
+}
+
+function thumbable(name) { var t = ftype(name); return t === 'img' || t === 'video' || t === 'audio'; }
+function extOf(n) { var i = n.lastIndexOf('.'); return i < 0 ? '' : n.slice(i + 1).toLowerCase(); }
+function perm(msg) { var e = new Error(msg); e.perm = true; return e; } // 确定性失败（无封面 / 无法解码），会被缓存
+/* 居中裁成正方形并缩小到 THUMB_SIZE */
+function toThumb(src, sw, sh) {
+  return new Promise(function (res, rej) {
+    if (!sw || !sh) { rej(perm('尺寸无效')); return; }
+    var c = document.createElement('canvas'); c.width = c.height = THUMB_SIZE;
+    var g = c.getContext('2d'), k = Math.max(THUMB_SIZE / sw, THUMB_SIZE / sh), w = sw * k, h = sh * k;
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(src, (THUMB_SIZE - w) / 2, (THUMB_SIZE - h) / 2, w, h);
+    c.toBlob(function (b) { b ? res(b) : rej(new Error('缩略图生成失败')); }, 'image/webp', 0.82);
+  });
+}
+function loadImg(blob) {
+  return new Promise(function (res, rej) {
+    var u = URL.createObjectURL(blob), im = new Image();
+    im.onload = function () { URL.revokeObjectURL(u); res(im); };
+    im.onerror = function () { URL.revokeObjectURL(u); rej(perm('图片无法解码')); };
+    im.src = u;
+  });
+}
+async function imgThumb(name, src) {
+  var blob, sz = src.file ? src.file.size : src.size;
+  if (sz > THUMB_MAX_IMG) throw perm('图片过大');
+  if (src.file) blob = src.file;
+  else {
+    var r = await fetch(src.url, { credentials: 'same-origin' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    blob = await r.blob();
+  }
+  if (extOf(name) === 'svg') blob = new Blob([blob], { type: 'image/svg+xml' });
+  var im = await loadImg(blob);
+  return toThumb(im, im.naturalWidth || 256, im.naturalHeight || 256);
+}
+/* 视频：只加载到第一帧就停止下载 */
+function videoThumb(src) {
+  return new Promise(function (res, rej) {
+    var v = document.createElement('video'), url = src.file ? URL.createObjectURL(src.file) : src.url;
+    var done = false, tm, seekTm;
+    v.muted = true; v.preload = 'auto'; v.playsInline = true; v.setAttribute('playsinline', '');
+    function fin(err, blob) {
+      if (done) return; done = true; clearTimeout(tm); clearTimeout(seekTm);
+      v.onloadeddata = v.onloadedmetadata = v.onseeked = v.onerror = null;
+      try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+      if (src.file) URL.revokeObjectURL(url);
+      if (err) rej(err); else res(blob);
+    }
+    function grab() {
+      if (done) return;
+      if (!v.videoWidth) { fin(perm('没有视频画面')); return; }
+      toThumb(v, v.videoWidth, v.videoHeight).then(function (b) { fin(null, b); }, function (e) { fin(e); });
+    }
+    tm = setTimeout(function () { fin(new Error('视频加载超时')); }, 30000);
+    v.onerror = function () { fin(perm('浏览器无法解码该视频')); };
+    v.onloadeddata = function () { setTimeout(grab, 40); };
+    v.onloadedmetadata = function () {
+      // 部分浏览器（如 iOS Safari）不会自动加载首帧：稍后手动定位到开头触发解码
+      seekTm = setTimeout(function () { if (!done && v.readyState < 2) { v.onseeked = grab; try { v.currentTime = 0.01; } catch (e) {} } }, 1500);
+    };
+    v.src = url;
+  });
+}
+/* 按偏移读取文件的一段字节：本地 File 直接切片，远程文件用 Range 请求（只下载需要的部分） */
+function rangeReader(src) {
+  return async function (off, len) {
+    if (src.file) return new Uint8Array(await src.file.slice(off, off + len).arrayBuffer());
+    var r = await fetch(src.url, { credentials: 'same-origin', headers: { Range: 'bytes=' + off + '-' + (off + len - 1) } });
+    if (r.status === 416) return new Uint8Array(0);
+    if (r.status !== 206 && r.status !== 200) throw new Error('HTTP ' + r.status);
+    var b = new Uint8Array(await r.arrayBuffer());
+    return r.status === 200 ? b.subarray(off, off + len) : b;
+  };
+}
+function u32be(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+function synch(b, o) { return (b[o] & 127) * 2097152 + (b[o + 1] & 127) * 16384 + (b[o + 2] & 127) * 128 + (b[o + 3] & 127); }
+function latin(b, s, e) { var t = ''; for (var i = s; i < e && i < b.length; i++) t += String.fromCharCode(b[i]); return t; }
+function parseApic(f, v22) {
+  var enc = f[0], i = 1, type;
+  if (v22) i += 3; else { while (i < f.length && f[i] !== 0) i++; i++; }
+  type = f[i]; i++;
+  if (enc === 1 || enc === 2) { while (i + 1 < f.length && !(f[i] === 0 && f[i + 1] === 0)) i += 2; i += 2; }
+  else { while (i < f.length && f[i] !== 0) i++; i++; }
+  if (i >= f.length) return null;
+  return { type: type, data: f.subarray(i) };
+}
+/* MP3：ID3v2 的 APIC（v2.2 为 PIC）帧 */
+async function id3Cover(rd) {
+  var h = await rd(0, 10);
+  if (h.length < 10 || latin(h, 0, 3) !== 'ID3') return null;
+  var ver = h[3], flags = h[5], size = synch(h, 6);
+  if (size < 10 || size > 16 * 1024 * 1024) return null;
+  var d = await rd(10, size);
+  if (flags & 0x80) {
+    var o = [], k;
+    for (k = 0; k < d.length; k++) { o.push(d[k]); if (d[k] === 0xff && d[k + 1] === 0) k++; }
+    d = Uint8Array.from(o);
+  }
+  var p = 0, best = null, idLen = ver === 2 ? 3 : 4, hdLen = ver === 2 ? 6 : 10;
+  if (flags & 0x40) p = ver === 4 ? synch(d, 0) : u32be(d, 0) + 4;
+  while (p + hdLen <= d.length) {
+    if (d[p] === 0) break;
+    var id = latin(d, p, p + idLen), fs;
+    if (ver === 2) fs = (d[p + 3] << 16) | (d[p + 4] << 8) | d[p + 5];
+    else if (ver === 4) fs = synch(d, p + 4);
+    else fs = u32be(d, p + 4);
+    var s = p + hdLen, e = s + fs;
+    if (fs <= 0 || e > d.length) break;
+    if (id === 'APIC' || id === 'PIC') {
+      var pic = parseApic(d.subarray(s, e), ver === 2);
+      if (pic && (!best || (pic.type === 3 && best.type !== 3))) best = pic;
+      if (best && best.type === 3) break;
+    }
+    p = e;
+  }
+  return best ? best.data : null;
+}
+/* FLAC：METADATA_BLOCK_PICTURE（块类型 6） */
+async function flacCover(rd) {
+  var h = await rd(0, 4);
+  if (h.length < 4 || latin(h, 0, 4) !== 'fLaC') return null;
+  var off = 4, best = null;
+  for (var n = 0; n < 64; n++) {
+    var b = await rd(off, 4);
+    if (b.length < 4) break;
+    var type = b[0] & 0x7f, last = b[0] & 0x80, len = (b[1] << 16) | (b[2] << 8) | b[3];
+    if (type === 6 && len > 32 && len < 16 * 1024 * 1024) {
+      var d = await rd(off + 4, len);
+      var pt = u32be(d, 0), p = 8 + u32be(d, 4);
+      p += 4 + u32be(d, p); // 描述
+      p += 16; // 宽、高、色深、颜色数
+      var dl = u32be(d, p); p += 4;
+      var img = d.subarray(p, p + dl);
+      if (img.length > 16 && (!best || pt === 3)) best = img;
+      if (pt === 3 && best) break;
+    }
+    if (last) break;
+    off += 4 + len;
+  }
+  return best;
+}
+/* M4A：moov 中的 covr 原子 */
+async function mp4Cover(rd, size) {
+  var off = 0;
+  for (var n = 0; n < 64 && off + 8 <= size; n++) {
+    var h = await rd(off, 16);
+    if (h.length < 8) break;
+    var sz = u32be(h, 0), hd = 8, type = latin(h, 4, 8);
+    if (sz === 1) { if (h.length < 16) break; sz = u32be(h, 8) * 4294967296 + u32be(h, 12); hd = 16; }
+    else if (sz === 0) sz = size - off;
+    if (sz < hd) break;
+    if (type === 'moov') {
+      if (sz > 32 * 1024 * 1024) return null;
+      var m = await rd(off, sz);
+      for (var i = 4; i + 28 < m.length; i++) {
+        if (m[i] === 0x63 && m[i + 1] === 0x6f && m[i + 2] === 0x76 && m[i + 3] === 0x72) {
+          var ds = u32be(m, i + 4);
+          if (ds > 16 && latin(m, i + 8, i + 12) === 'data') return m.subarray(i + 20, Math.min(m.length, i + 4 + ds));
+        }
+      }
+      return null;
+    }
+    off += sz;
+  }
+  return null;
+}
+async function audioThumb(name, src) {
+  var ext = extOf(name), rd = rangeReader(src), size = src.file ? src.file.size : src.size, raw = null;
+  if (ext === 'mp3') raw = await id3Cover(rd);
+  else if (ext === 'flac') raw = await flacCover(rd);
+  else if (ext === 'm4a') raw = await mp4Cover(rd, size);
+  else throw perm('该音频格式不支持读取封面');
+  if (!raw || raw.length < 16) throw perm('没有封面');
+  var type = raw[0] === 0x89 ? 'image/png' : (raw[0] === 0x47 ? 'image/gif' : (raw[0] === 0x52 ? 'image/webp' : 'image/jpeg'));
+  var im = await loadImg(new Blob([raw], { type: type }));
+  return toThumb(im, im.naturalWidth, im.naturalHeight);
+}
+function makeThumb(name, src) {
+  var t = ftype(name);
+  if (t === 'img') return imgThumb(name, src);
+  if (t === 'video') return videoThumb(src);
+  if (t === 'audio') return audioThumb(name, src);
+  return Promise.reject(perm('类型不支持'));
+}
+function thumbSet(id, blob) { THUMB_URLS[id] = blob ? URL.createObjectURL(blob) : ''; }
+function thumbApply(fi, it) {
+  var u = THUMB_URLS[it.id];
+  if (!u) return;
+  var im = el('img', { alt: '', draggable: 'false' });
+  im.onload = function () {
+    fi.innerHTML = ''; fi.classList.add('th'); fi.appendChild(im);
+    if (ftype(it.n) === 'video') fi.appendChild(el('span', { class: 'vb' }, icon('play')));
+  };
+  im.src = u;
+}
+async function thumbShow(fi, it) {
+  if (!S.cfg.thumbs || !fi.isConnected) return;
+  var u = THUMB_URLS[it.id];
+  if (u !== undefined) { if (u) thumbApply(fi, it); return; }
+  if (THUMB_FAIL[it.id]) return;
+  var rec = await tGet(it.id);
+  if (rec && 'b' in rec) { thumbSet(it.id, rec.b); thumbApply(fi, it); return; }
+  TH.q.push({ fi: fi, it: it });
+  thumbPump();
+}
+function thumbPump() {
+  while (TH.run < TH.max && TH.q.length) {
+    var j = TH.q.shift();
+    if (!j.fi.isConnected || !S.cfg.thumbs) continue;
+    TH.run++;
+    thumbWork(j).then(thumbDone, thumbDone);
+  }
+}
+function thumbDone() { TH.run--; thumbPump(); }
+async function thumbWork(j) {
+  var it = j.it, blob = null;
+  try { blob = await makeThumb(it.n, { url: fileURL(it.id), size: it.s }); }
+  catch (e) {
+    if (!e || !e.perm) { THUMB_FAIL[it.id] = 1; return; }
+  }
+  tPut(it.id, { b: blob || null, t: Date.now() });
+  thumbSet(it.id, blob);
+  thumbApply(j.fi, it);
+}
+/* 渲染文件列表后调用：只为进入可视区域的条目生成缩略图 */
+function thumbWatch(list) {
+  if (TH.io) TH.io.disconnect();
+  TH.q = [];
+  if (!S.cfg.thumbs || !list.length) return;
+  if (!window.IntersectionObserver) { list.forEach(function (x) { thumbShow(x.fi, x.it); }); return; }
+  if (!TH.io) TH.io = new IntersectionObserver(function (es) {
+    es.forEach(function (e) {
+      if (!e.isIntersecting) return;
+      TH.io.unobserve(e.target);
+      thumbShow(e.target, e.target._it);
+    });
+  }, { rootMargin: '200px' });
+  list.forEach(function (x) { x.fi._it = x.it; TH.io.observe(x.fi); });
+}
+/* 上传完成后直接用本地文件生成缩略图，省去再次下载 */
+function thumbFromFile(id, name, file) {
+  if (!S.cfg.thumbs || !file || !file.size || !thumbable(name)) return;
+  makeThumb(name, { file: file, size: file.size }).then(function (b) {
+    tPut(id, { b: b || null, t: Date.now() }); thumbSet(id, b);
+  }, function (e) { if (e && e.perm) tPut(id, { b: null, t: Date.now() }); });
 }
 /* ================= 预览 ================= */
+/* 音量：记住手动调整后的音量与静音状态（localStorage，仅当前设备） */
+function rememberVolume(m) {
+  var vol = parseFloat(ls('gp_volume'));
+  if (vol >= 0 && vol <= 1) m.volume = vol;
+  if (ls('gp_muted') === '1') m.muted = true;
+  m.addEventListener('volumechange', function () { ls('gp_volume', String(m.volume)); ls('gp_muted', m.muted ? '1' : '0'); });
+}
+/* 预览缓存线程数（仅当前设备） */
+function previewThreads() {
+  var n = parseInt(ls('gp_pthreads') || '', 10);
+  if (n >= 2 && n <= 8) return n;
+  return /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 3 : 5;
+}
+/* 音视频地址：Service Worker 已接管页面时附带 mt 参数，由它拆分成多线程分段下载并缓存 */
+function mediaURL(id) {
+  var u = fileURL(id);
+  return (navigator.serviceWorker && navigator.serviceWorker.controller) ? u + '&mt=' + previewThreads() : u;
+}
 function openPreview(item) {
   var list = S.items.filter(function (x) { return x.t === 'f' && PREV[ftype(x.n)]; });
   var idx = list.findIndex(function (x) { return x.id === item.id; });
@@ -2690,10 +3056,16 @@ function openPreview(item) {
       body.appendChild(spin);
       var im = el('img', { alt: it.n }); im.onload = ready; im.onerror = function () { fail('图片加载失败'); }; im.src = url; wrap.appendChild(im);
     } else if (typ === 'video') {
-      var video = rememberMediaVolume(el('video', { src: url, controls: true, playsinline: true, preload: 'metadata', onerror: function () { fail('浏览器无法播放此视频格式，请下载后观看'); } })); wrap.appendChild(video); requestAnimationFrame(ready);
+      var vd = el('video', { controls: true, playsinline: true, preload: 'auto' });
+      rememberVolume(vd);
+      vd.onerror = function () { if (my !== seq) return; if (vd.src.indexOf('&mt=') > 0) { vd.src = url; vd.load(); } else fail('浏览器无法播放此视频格式，请下载后观看'); };
+      vd.src = mediaURL(it.id); wrap.appendChild(vd); requestAnimationFrame(ready);
     } else if (typ === 'audio') {
       wrap.className = 'pvc info'; wrap.appendChild(el('span', { class: 'fi t-audio' }, icon('music'))); wrap.appendChild(el('p', { text: it.n }));
-      var audio = rememberMediaVolume(el('audio', { src: url, controls: true, style: 'width:min(420px,86%);margin-top:14px', onerror: function () { fail('浏览器无法播放此音频格式，请下载后收听'); } })); wrap.appendChild(audio); requestAnimationFrame(ready);
+      var ad = el('audio', { controls: true, preload: 'auto', style: 'width:min(420px,86%);margin-top:14px' });
+      rememberVolume(ad);
+      ad.onerror = function () { if (my !== seq) return; if (ad.src.indexOf('&mt=') > 0) { ad.src = url; ad.load(); } else fail('浏览器无法播放此音频格式，请下载后收听'); };
+      ad.src = mediaURL(it.id); wrap.appendChild(ad); requestAnimationFrame(ready);
     } else if (typ === 'pdf') {
       wrap.appendChild(el('iframe', { src: url, title: it.n })); requestAnimationFrame(ready);
     } else if (typ === 'office') {
@@ -2727,6 +3099,21 @@ function openPreview(item) {
   show(idx);
 }
 /* ================= 设置 ================= */
+function toggleSwitch(on, cb) {
+  var b = el('button', { class: 'sw' + (on ? ' on' : ''), type: 'button', role: 'switch', 'aria-checked': on ? 'true' : 'false' });
+  b.set = function (v) { b.classList.toggle('on', v); b.setAttribute('aria-checked', v ? 'true' : 'false'); };
+  b.onclick = function () { var v = !b.classList.contains('on'); b.set(v); cb(v, b); };
+  return b;
+}
+function putConfig(patch) { return api('config', { method: 'PUT', json: patch }); }
+function absorbCfg(c) {
+  if (!c) return;
+  if (c.title != null) S.cfg.title = c.title;
+  if (c.name != null) S.cfg.name = c.name;
+  if (c.logo != null) S.cfg.logo = c.logo;
+  if (c.thumbs != null) S.cfg.thumbs = c.thumbs;
+  if (c.split != null) S.cfg.split = c.split;
+}
 async function openSettings() {
   var v = el('div', { class: 'setv' });
   document.body.appendChild(v);
@@ -2735,21 +3122,36 @@ async function openSettings() {
   function close() { var i = MASKS.indexOf(ent); if (i >= 0) MASKS.splice(i, 1); v.classList.remove('show'); setTimeout(function () { v.remove(); }, 400); }
   requestAnimationFrame(function () { requestAnimationFrame(function () { v.classList.add('show'); }); });
   var statEl = el('div', { class: 'kv', text: '加载中…' }), repoEl = el('div', { class: 'kv', text: '…' });
-  var titleInp = el('input', { class: 'inp', maxlength: '60', placeholder: '浏览器标签页标题' }); titleInp.value = S.cfg.title || 'Gitpan';
-  var driveInp = el('input', { class: 'inp', maxlength: '60', placeholder: '页面左上角网盘名称' }); driveInp.value = S.cfg.driveName || S.cfg.title || 'Gitpan';
+  var i;
+
+  /* ---- 网站标题（只作用于浏览器标签页） ---- */
+  var titleInp = el('input', { class: 'inp', maxlength: '60', placeholder: 'Gitpan' }); titleInp.value = S.cfg.title;
+  async function saveTitle() {
+    var t = titleInp.value.trim() || 'Gitpan';
+    try { var r = await run('正在保存…', function () { return putConfig({ title: t }); }); absorbCfg(r); titleInp.value = S.cfg.title; renderBrand(); toast('网站标题已保存', 'ok'); } catch (e) {}
+  }
+  titleInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveTitle(); });
+  /* ---- 网盘名称（只作用于页面左上角 Logo 右侧） ---- */
+  var nameInp = el('input', { class: 'inp', maxlength: '60', placeholder: 'Gitpan' }); nameInp.value = S.cfg.name;
+  async function saveName() {
+    var t = nameInp.value.trim() || 'Gitpan';
+    try { var r = await run('正在保存…', function () { return putConfig({ name: t }); }); absorbCfg(r); nameInp.value = S.cfg.name; renderBrand(); toast('网盘名称已保存', 'ok'); } catch (e) {}
+  }
+  nameInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveName(); });
+  /* ---- 网站图标（上传后裁剪 / 旋转，确认后才设置） ---- */
   var logoBox = el('div'), logoActs = el('div', { class: 'acts' });
-  var lf = el('input', { type: 'file', accept: 'image/*', hidden: true });
   function paintLogo() {
     var n = logoNode(); logoBox.innerHTML = ''; logoBox.appendChild(n);
     logoActs.innerHTML = '';
-    logoActs.appendChild(el('button', { class: 'btn', onclick: function () { lf.click(); } }, icon('upload'), '上传并裁剪'));
+    logoActs.appendChild(el('button', { class: 'btn', onclick: function () { lf.click(); } }, icon('upload'), '上传'));
     if (S.cfg.logo) logoActs.appendChild(el('button', { class: 'btn', onclick: rmLogo }, '移除'));
   }
+  var lf = el('input', { type: 'file', accept: 'image/*', hidden: true });
   lf.onchange = async function () {
     var f = lf.files[0]; lf.value = ''; if (!f) return;
     try {
-      var blob = await cropLogo(f);
-      if (!blob) return;
+      var blob = await cropIcon(f);
+      if (!blob) return; // 取消
       var r = await run('正在上传网站图标…', async function () {
         var res = await fetch('/api/logo', { method: 'PUT', headers: { 'Content-Type': 'image/png' }, body: blob });
         var d = await res.json().catch(function () { return {}; });
@@ -2762,30 +3164,34 @@ async function openSettings() {
   async function rmLogo() {
     try { await run('正在移除…', function () { return api('logo', { method: 'DELETE' }); }); S.cfg.logo = 0; paintLogo(); renderBrand(); toast('已移除网站图标', 'ok'); } catch (e) {}
   }
-  async function saveTitle() {
-    var t = titleInp.value.trim() || 'Gitpan';
-    try { var r = await run('正在保存…', function () { return api('config', { method: 'PUT', json: { title: t } }); }); S.cfg.title = r.title; titleInp.value = r.title; setMeta(); toast('浏览器标题已保存', 'ok'); } catch (e) {}
-  }
-  async function saveDriveName() {
-    var t = driveInp.value.trim() || 'Gitpan';
-    try { var r = await run('正在保存…', function () { return api('config', { method: 'PUT', json: { driveName: t } }); }); S.cfg.driveName = r.driveName; driveInp.value = r.driveName; renderBrand(); toast('网盘名称已保存', 'ok'); } catch (e) {}
-  }
-  titleInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveTitle(); });
-  driveInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveDriveName(); });
+  /* ---- 缩略图开关（站点级） ---- */
+  var thSw = toggleSwitch(S.cfg.thumbs !== false, async function (on, b) {
+    try {
+      var r = await run('正在保存…', function () { return putConfig({ thumbs: on }); });
+      absorbCfg(r);
+      if (S.ready && UI.rows && S.items.length) renderList(false);
+      toast(on ? '已开启缩略图' : '已关闭缩略图', 'ok');
+    } catch (e) { b.set(!on); }
+  });
+  /* ---- 上传线程数 / 预览缓存线程数（仅本设备） ---- */
   var thSel = el('select', { class: 'inp' }, el('option', { value: '', text: '自动（推荐）' }));
-  for (var i = 1; i <= 6; i++) thSel.appendChild(el('option', { value: String(i), text: i + ' 线程' }));
+  for (i = 1; i <= 6; i++) thSel.appendChild(el('option', { value: String(i), text: i + ' 线程' }));
   thSel.value = ls('gp_threads') || '';
   thSel.onchange = function () { ls('gp_threads', thSel.value); };
-  var dlSel = el('select', { class: 'inp' }, [2, 3, 5, 10].map(function (n) { return el('option', { value: String(n), text: n + ' 个文件' }); }));
-  dlSel.value = String(S.cfg.downloadLimit || 3);
-  dlSel.onchange = async function () {
-    try { var r = await run('正在保存…', function () { return api('config', { method: 'PUT', json: { downloadLimit: Number(dlSel.value) } }); }); S.cfg.downloadLimit = r.downloadLimit; toast('下载方式设置已保存', 'ok'); } catch (e) {}
+  var ptSel = el('select', { class: 'inp' }, el('option', { value: '', text: '自动（推荐）' }));
+  for (i = 2; i <= 8; i++) ptSel.appendChild(el('option', { value: String(i), text: i + ' 线程' }));
+  ptSel.value = ls('gp_pthreads') || '';
+  ptSel.onchange = function () { ls('gp_pthreads', ptSel.value); };
+  /* ---- 多文件下载：不超过 N 个文件时分别下载，不打包 ---- */
+  var splitSel = el('select', { class: 'inp' });
+  SPLITS.forEach(function (n) { splitSel.appendChild(el('option', { value: String(n), text: n === 1 ? '关闭（多个文件一律打包）' : '不超过 ' + n + ' 个文件' })); });
+  splitSel.value = String(S.cfg.split || 3);
+  splitSel.onchange = async function () {
+    var n = parseInt(splitSel.value, 10);
+    try { var r = await run('正在保存…', function () { return putConfig({ split: n }); }); absorbCfg(r); toast('已保存', 'ok'); }
+    catch (e) { splitSel.value = String(S.cfg.split || 3); }
   };
-  var thumbSel = el('select', { class: 'inp' }, el('option', { value: 'on', text: '开启' }), el('option', { value: 'off', text: '关闭' }));
-  thumbSel.value = S.cfg.thumbnails === false ? 'off' : 'on';
-  thumbSel.onchange = async function () {
-    try { var on = thumbSel.value === 'on'; var r = await run('正在保存…', function () { return api('config', { method: 'PUT', json: { thumbnails: on } }); }); S.cfg.thumbnails = r.thumbnails; toast('缩略图设置已保存', 'ok'); reload(); } catch (e) {}
-  };
+  /* ---- 主题 ---- */
   var seg = el('div', { class: 'seg' });
   [['auto', '自动'], ['light', '浅色'], ['dark', '深色']].forEach(function (o) {
     var b = el('button', { text: o[1], onclick: function () { ls('gp_theme', o[0]); applyTheme(); mark(); } });
@@ -2793,78 +3199,166 @@ async function openSettings() {
   });
   function mark() { var cur = ls('gp_theme') || 'auto'; Array.prototype.forEach.call(seg.children, function (b) { b.classList.toggle('on', b.dataset.k === cur); }); }
   mark();
-  function sec(i, h) { var c = el('div', { class: 'sc', style: '--i:' + i }, el('h3', { text: h })); Array.prototype.slice.call(arguments, 2).forEach(function (x) { c.appendChild(x); }); return c; }
-  function row(label, hint, ctl) { var r = el('div', { class: 'sr' }, el('div', { class: 'sl' }, label, hint ? el('small', { text: hint }) : null), ctl); r.dataset.search = (label + ' ' + (hint || '')).toLowerCase(); return r; }
-  var cards = [
-    sec(0, '站点', row('网站标题', '仅显示在浏览器标签页，不影响页面左上角名称', el('div', { class: 'acts' }, titleInp, el('button', { class: 'btn pri', onclick: saveTitle, text: '保存' }))),
-      row('网盘名称', '仅改变页面左上角 Logo 右侧显示的文字', el('div', { class: 'acts' }, driveInp, el('button', { class: 'btn pri', onclick: saveDriveName, text: '保存' }))),
-      row('网站图标', '上传后可在圆形裁剪框中拖动、缩放和旋转，确认后保存', el('div', { class: 'acts' }, logoBox, logoActs, lf))),
-    sec(1, '文件与下载', row('缩略图', '在文件列表显示图片、视频首帧和音频内嵌封面', thumbSel),
-      row('独立下载任务数量', '所选内容全部为文件且数量不超过阈值时，分别创建下载任务；否则打包 ZIP', dlSel)),
-    sec(2, '上传', row('上传线程数', '同时上传的分片数，内存较小的设备建议使用 1–2 个', thSel), row('分片大小', null, el('div', { class: 'kv', text: '20 MB（固定）' }))),
-    sec(3, '外观', row('主题', null, seg)),
-    sec(4, '存储', row('GitHub 仓库', null, repoEl), row('已存储', null, statEl)),
-    sec(5, '账户', row('退出登录', '退出后需要重新输入密码', el('button', { class: 'btn', onclick: async function () { await fetch('/api/logout', { method: 'POST' }); close(); showLogin(); } }, icon('logout'), '退出')))
-  ];
-  var search = el('input', { class: 'inp setsearch', type: 'search', placeholder: '搜索设置项目…', 'aria-label': '搜索设置项目' });
-  search.addEventListener('input', function () {
-    var q = search.value.trim().toLowerCase();
-    cards.forEach(function (card) {
-      var rows = Array.prototype.slice.call(card.querySelectorAll('.sr')), shown = 0;
-      rows.forEach(function (r) { var ok = !q || r.dataset.search.indexOf(q) >= 0; r.hidden = !ok; if (ok) shown++; });
-      card.hidden = !!q && shown === 0;
+
+  /* ---- 设置项搜索 ---- */
+  var secs = [];
+  function sec(n, h) {
+    var rows = Array.prototype.slice.call(arguments, 2);
+    var e = el('div', { class: 'sc', style: '--i:' + n }, el('h3', { text: h }), rows);
+    secs.push({ el: e, h: h, rows: rows });
+    return e;
+  }
+  function row(label, hint, ctl, kw) {
+    var r = el('div', { class: 'sr' }, el('div', { class: 'sl' }, label, hint ? el('small', { text: hint }) : null), ctl);
+    r.dataset.k = (label + ' ' + (hint || '') + ' ' + (kw || '')).toLowerCase();
+    return r;
+  }
+  var sIn = el('input', { type: 'search', placeholder: '搜索设置项', autocomplete: 'off', spellcheck: 'false', 'aria-label': '搜索设置项' });
+  var empty = el('div', { class: 'sc', style: 'display:none' }, el('div', { class: 'empty' }, icon('search'), el('div', { text: '没有找到相关设置' })));
+  function filt() {
+    var q = sIn.value.trim().toLowerCase(), terms = q ? q.split(/\s+/) : [], any = false;
+    secs.forEach(function (s) {
+      var head = s.h.toLowerCase(), shown = 0;
+      s.rows.forEach(function (r) {
+        var k = r.dataset.k + ' ' + head, ok = terms.every(function (t) { return k.indexOf(t) >= 0; });
+        r.style.display = ok ? '' : 'none';
+        if (ok) shown++;
+      });
+      s.el.style.display = shown ? '' : 'none';
+      if (shown) any = true;
     });
+    empty.style.display = any ? 'none' : '';
+  }
+  sIn.addEventListener('input', filt);
+  sIn.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && sIn.value) { e.stopPropagation(); sIn.value = ''; filt(); }
   });
-  var sh = el('div', { class: 'sh' }, el('button', { class: 'ib', 'aria-label': '返回', onclick: close }, icon('chev')), el('h2', { text: '设置' }), search);
-  var inner = el('div', { class: 'sin' }, sh, cards);
-  v.appendChild(inner);
+
+  var cacheBtn = el('button', { class: 'btn', onclick: async function () {
+    await tClear(); thumbReset();
+    if (S.ready && UI.rows && S.items.length) renderList(false);
+    toast('已清除本设备上的缩略图缓存', 'ok');
+  } }, icon('trash'), '清除');
+  var sections = [
+    sec(0, '站点',
+      row('网站标题', '只显示在浏览器标签页', el('div', { class: 'acts' }, titleInp, el('button', { class: 'btn pri', onclick: saveTitle, text: '保存' })), '标题 浏览器 标签页 title tab'),
+      row('网盘名称', '只显示在页面左上角、Logo 右侧', el('div', { class: 'acts' }, nameInp, el('button', { class: 'btn pri', onclick: saveName, text: '保存' })), '名称 左上角 品牌 name'),
+      row('网站图标', '上传后可裁剪、旋转为圆形徽标，确认后才会设置；保存在 GitHub 仓库中', el('div', { class: 'acts' }, logoBox, logoActs, lf), '图标 logo favicon 徽标 头像 裁剪 旋转 圆形'),
+      row('缩略图', '在文件列表中显示图片、视频（首帧）和音频封面的缩略图', thSw, '缩略图 预览图 封面 图片 视频 音频 thumbnail')),
+    sec(1, '上传',
+      row('上传线程数', '同时上传的分片数，内存较小的设备建议使用 1–2 个（仅本设备）', thSel, '上传 线程 并发 分片'),
+      row('分片大小', null, el('div', { class: 'kv', text: '20 MB（固定）' }), '分片 大小')),
+    sec(2, '下载与预览',
+      row('多文件下载方式', '同时下载的文件数量不超过该值时，分别创建多个下载任务，不打包为压缩包；包含文件夹时仍会打包', splitSel, '下载 打包 压缩包 zip 拆分 多个 文件 数量'),
+      row('预览缓存线程数', '预览音频 / 视频时的多线程下载缓存，减少卡顿（仅本设备）', ptSel, '预览 播放 音频 视频 缓存 多线程 卡顿 加载')),
+    sec(3, '外观', row('主题', null, seg, '主题 深色 浅色 夜间 暗色 theme')),
+    sec(4, '存储',
+      row('GitHub 仓库', null, repoEl, '仓库 github repo'),
+      row('已存储', null, statEl, '容量 用量 文件 大小'),
+      row('缩略图缓存', '缩略图保存在本设备浏览器中；清除后会在需要时重新生成', cacheBtn, '缩略图 缓存 清除 清理')),
+    sec(5, '账户', row('退出登录', '退出后需要重新输入密码', el('button', { class: 'btn', onclick: async function () { await fetch('/api/logout', { method: 'POST' }); close(); showLogin(); } }, icon('logout'), '退出'), '退出 登出 密码 logout'))
+  ];
+  var head = el('div', { class: 'sh' }, el('button', { class: 'ib', 'aria-label': '返回', onclick: close }, icon('chev')), el('h2', { text: '设置' }),
+    el('label', { class: 'ssb' }, icon('search'), sIn));
+  v.appendChild(el('div', { class: 'sin' }, head, sections, empty));
   paintLogo();
   try {
     var c = await api('config');
-    S.cfg.title = c.title || 'Gitpan'; S.cfg.driveName = c.driveName || c.title || 'Gitpan'; S.cfg.logo = c.logo || 0;
-    S.cfg.thumbnails = c.thumbnails !== false; S.cfg.downloadLimit = c.downloadLimit || 3;
-    titleInp.value = S.cfg.title; driveInp.value = S.cfg.driveName; dlSel.value = String(S.cfg.downloadLimit); thumbSel.value = S.cfg.thumbnails ? 'on' : 'off';
-    renderBrand(); paintLogo();
+    absorbCfg(c); renderBrand(); paintLogo();
+    titleInp.value = S.cfg.title; nameInp.value = S.cfg.name; thSw.set(S.cfg.thumbs !== false); splitSel.value = String(S.cfg.split || 3);
     repoEl.textContent = c.repo + '（' + c.branch + '）';
     statEl.textContent = c.stats.files + ' 个文件 · ' + c.stats.folders + ' 个文件夹 · ' + fmtSize(c.stats.bytes);
   } catch (e) { statEl.textContent = '加载失败'; }
 }
-function cropLogo(file) {
-  return new Promise(function (resolve, reject) {
-    if (!file.type || file.type.indexOf('image/') !== 0) { reject(new Error('请选择图片文件')); return; }
-    var url = URL.createObjectURL(file), im = new Image();
-    im.onload = async function () {
-      URL.revokeObjectURL(url);
-      var angle = 0, zoom = 1, ox = 0, oy = 0, dragging = false, sx = 0, sy = 0, bx = 0, by = 0;
-      var stage = el('div', { class: 'crop-stage' }), canvas = document.createElement('canvas'); canvas.width = canvas.height = 520;
-      var ctx = canvas.getContext('2d'); stage.appendChild(canvas);
-      var range = el('input', { type: 'range', min: '1', max: '3', step: '0.01', value: '1', 'aria-label': '缩放' });
-      var angleText = el('span', { class: 'kv', text: '0°' });
-      var controls = el('div', { class: 'crop-controls' }, el('button', { class: 'btn', text: '−90°', onclick: function () { angle = (angle + 270) % 360; draw(); } }),
-        el('button', { class: 'btn', text: '旋转 90°', onclick: function () { angle = (angle + 90) % 360; draw(); } }), angleText, range);
-      var hint = el('p', { class: 'hint', style: 'text-align:center', text: '拖动图片调整裁剪位置，使用滑块缩放；圆形以外的部分不会显示。' });
-      var bodyBox = el('div', null, stage, controls, hint);
-      function draw() {
-        ctx.clearRect(0, 0, 520, 520); ctx.save(); ctx.beginPath(); ctx.arc(260, 260, 260, 0, Math.PI * 2); ctx.clip();
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 520, 520);
-        var rad = angle * Math.PI / 180, rw = (angle % 180) ? im.height : im.width, rh = (angle % 180) ? im.width : im.height;
-        var scale = Math.max(520 / rw, 520 / rh) * zoom;
-        ctx.translate(260 + ox * 2, 260 + oy * 2); ctx.rotate(rad); ctx.scale(scale, scale); ctx.drawImage(im, -im.width / 2, -im.height / 2); ctx.restore();
-        angleText.textContent = angle + '°';
-      }
-      range.oninput = function () { zoom = Number(range.value); draw(); };
-      stage.addEventListener('pointerdown', function (e) { dragging = true; stage.setPointerCapture(e.pointerId); sx = e.clientX; sy = e.clientY; bx = ox; by = oy; });
-      stage.addEventListener('pointermove', function (e) { if (!dragging) return; var r = stage.getBoundingClientRect(); ox = bx + (e.clientX - sx) * (520 / r.width) / 2; oy = by + (e.clientY - sy) * (520 / r.height) / 2; draw(); });
-      stage.addEventListener('pointerup', function () { dragging = false; }); stage.addEventListener('pointercancel', function () { dragging = false; });
-      draw();
-      var answer = await dialog({ title: '裁剪网站图标', body: bodyBox, wide: true, ok: '确认并使用', check: function () {
-        return new Promise(function (res) { canvas.toBlob(function (blob) { if (!blob) { toast('图片处理失败', 'err'); res(false); } else res(blob); }, 'image/png'); });
-      } });
-      resolve(answer || null);
-    };
-    im.onerror = function () { URL.revokeObjectURL(url); reject(new Error('无法读取这张图片')); };
-    im.src = url;
+/* ---------- 网站图标：裁剪 / 旋转 ---------- */
+async function cropIcon(file) {
+  var url = URL.createObjectURL(file), im = new Image();
+  try {
+    await new Promise(function (res, rej) { im.onload = res; im.onerror = function () { rej(new Error('无法读取这张图片')); }; im.src = url; });
+  } catch (e) { URL.revokeObjectURL(url); throw e; }
+  var iw = im.naturalWidth || 256, ih = im.naturalHeight || 256;
+  var K = 480, DP = K * 0.8, OUT = 256; // 预览画布边长 / 预览圆直径 / 输出边长
+  var st = { x: 0, y: 0, z: 1, r: 0 }; // 偏移（以圆直径为单位）、缩放、旋转角度
+  var cv = el('canvas', { class: 'crop-cv', width: K, height: K });
+  var g = cv.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  function place(c, cx, cy, D) {
+    c.translate(cx + st.x * D, cy + st.y * D);
+    c.rotate(st.r * Math.PI / 180);
+    var sc = D / Math.min(iw, ih) * st.z;
+    c.scale(sc, sc);
+    c.drawImage(im, -iw / 2, -ih / 2, iw, ih);
+  }
+  function paint() {
+    g.clearRect(0, 0, K, K);
+    g.fillStyle = '#10141b'; g.fillRect(0, 0, K, K);
+    // 圆内用棋盘格表示透明区域
+    g.save(); g.beginPath(); g.arc(K / 2, K / 2, DP / 2, 0, Math.PI * 2); g.clip();
+    for (var yy = 0; yy < K; yy += 20) for (var xx = 0; xx < K; xx += 20) { g.fillStyle = ((xx + yy) / 20) % 2 ? '#2a303c' : '#343b48'; g.fillRect(xx, yy, 20, 20); }
+    g.restore();
+    g.save(); place(g, K / 2, K / 2, DP); g.restore();
+    g.save(); g.fillStyle = 'rgba(8,10,14,.62)'; g.beginPath(); g.rect(0, 0, K, K); g.arc(K / 2, K / 2, DP / 2, 0, Math.PI * 2); g.fill('evenodd'); g.restore();
+    g.save(); g.strokeStyle = 'rgba(255,255,255,.92)'; g.lineWidth = 2; g.beginPath(); g.arc(K / 2, K / 2, DP / 2, 0, Math.PI * 2); g.stroke(); g.restore();
+  }
+  var zIn = el('input', { type: 'range', min: '20', max: '500', step: '1', value: '100', 'aria-label': '缩放' });
+  var rIn = el('input', { type: 'range', min: '-180', max: '180', step: '1', value: '0', 'aria-label': '旋转' });
+  var zVal = el('span', { class: 'cv', text: '100%' }), rVal = el('span', { class: 'cv', text: '0°' });
+  function sync() {
+    zIn.value = Math.round(st.z * 100); zVal.textContent = Math.round(st.z * 100) + '%';
+    rIn.value = Math.round(st.r); rVal.textContent = Math.round(st.r) + '°';
+    paint();
+  }
+  function setZ(z) { st.z = Math.max(0.2, Math.min(5, z)); sync(); }
+  function setR(r) { st.r = ((r + 180) % 360 + 360) % 360 - 180; sync(); }
+  zIn.oninput = function () { setZ(zIn.value / 100); };
+  rIn.oninput = function () { setR(+rIn.value); };
+  // 拖动平移 / 双指缩放 / 滚轮缩放
+  var ptrs = {};
+  cv.addEventListener('pointerdown', function (e) {
+    ptrs[e.pointerId] = { x: e.clientX, y: e.clientY };
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    cv.classList.add('grab');
   });
+  cv.addEventListener('pointermove', function (e) {
+    var p = ptrs[e.pointerId]; if (!p) return;
+    var ids = Object.keys(ptrs);
+    if (ids.length >= 2) {
+      var a = ptrs[ids[0]], b = ptrs[ids[1]], d0 = Math.hypot(a.x - b.x, a.y - b.y);
+      p.x = e.clientX; p.y = e.clientY;
+      var d1 = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d0 > 0 && d1 > 0) setZ(st.z * d1 / d0);
+    } else {
+      var rc = cv.getBoundingClientRect(), k = K / rc.width / DP;
+      st.x += (e.clientX - p.x) * k; st.y += (e.clientY - p.y) * k;
+      p.x = e.clientX; p.y = e.clientY; paint();
+    }
+  });
+  function endPtr(e) { delete ptrs[e.pointerId]; if (!Object.keys(ptrs).length) cv.classList.remove('grab'); }
+  cv.addEventListener('pointerup', endPtr); cv.addEventListener('pointercancel', endPtr);
+  cv.addEventListener('wheel', function (e) { e.preventDefault(); setZ(st.z * Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+  var box = el('div', { class: 'crop' }, cv,
+    el('div', { class: 'cr-hint', text: '拖动图片调整位置，滚轮 / 双指缩放；圆圈内即为最终的圆形图标' }),
+    el('div', { class: 'cr-row' }, el('span', { class: 'cl', text: '缩放' }), zIn, zVal),
+    el('div', { class: 'cr-row' }, el('span', { class: 'cl', text: '旋转' }), rIn, rVal),
+    el('div', { class: 'cr-btns' },
+      el('button', { class: 'btn', type: 'button', onclick: function () { setR(st.r - 90); } }, icon('rotccw'), '向左 90°'),
+      el('button', { class: 'btn', type: 'button', onclick: function () { setR(st.r + 90); } }, icon('rotcw'), '向右 90°'),
+      el('button', { class: 'btn', type: 'button', onclick: function () { st.x = st.y = 0; st.z = 1; st.r = 0; sync(); } }, icon('refresh'), '重置')));
+  sync();
+  var blob = await dialog({
+    title: '裁剪网站图标', body: box, ok: '确认并设置', wide: true,
+    check: function () {
+      return new Promise(function (res) {
+        var o = document.createElement('canvas'); o.width = o.height = OUT;
+        var c = o.getContext('2d'); c.imageSmoothingQuality = 'high';
+        c.beginPath(); c.arc(OUT / 2, OUT / 2, OUT / 2, 0, Math.PI * 2); c.clip();
+        place(c, OUT / 2, OUT / 2, OUT);
+        o.toBlob(function (b) { if (!b) toast('图片处理失败', 'err'); res(b || false); }, 'image/png');
+      });
+    }
+  });
+  URL.revokeObjectURL(url);
+  return blob || null;
 }
 /* ================= 启动 ================= */
 (async function init() {
@@ -2873,7 +3367,8 @@ function cropLogo(file) {
     var d = await r.json().catch(function () { return null; });
     if (!d) throw new Error('接口返回异常（HTTP ' + r.status + '）。若为 404，请确认已部署最新版 worker.js，并通过 Worker 的域名访问。');
     if (d.setup && d.setup.length) { showSetup(d.setup); return; }
-    S.cfg.title = d.title || 'Gitpan'; S.cfg.driveName = d.driveName || d.title || 'Gitpan'; S.cfg.logo = d.logo || 0; S.cfg.thumbnails = d.thumbnails !== false; S.cfg.downloadLimit = d.downloadLimit || 3;
+    S.cfg.title = d.title || 'Gitpan'; S.cfg.name = d.name != null ? d.name : S.cfg.title; S.cfg.logo = d.logo || 0; S.cfg.thumbs = d.thumbs !== false; S.cfg.split = d.split || 3;
+    try { if ('serviceWorker' in navigator) navigator.serviceWorker.register('/gp-sw.js', { scope: '/' }).catch(function () {}); } catch (e) {}
     if (d.warn) setTimeout(function () { toast(d.warn, 'err', 6000); }, 400);
     setMeta();
     var sm = /^\/s\/([0-9a-f]{16})\/?$/.exec(location.pathname);
