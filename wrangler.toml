@@ -1,7 +1,21 @@
 name = "gitpan-preview"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+
 workers_dev = true
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issue_detection]
+enabled = true
 
 # 非敏感变量可以写在这里（也可以改在控制台里设置）。
 # PASSWORD 和 TOKEN 属于敏感信息，请不要写进文件，使用：
