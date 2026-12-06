@@ -22,7 +22,9 @@ enabled = true
 #   npx wrangler secret put PASSWORD
 #   npx wrangler secret put TOKEN
 [vars]
-#NAME = "你的GitHub用户名"
-#REPO = "gitpan-storage"
+# NAME = "你的GitHub用户名"
+# REPO = "gitpan-storage"
 # BRANCH = "main"   # 可选；不填则使用仓库默认分支
 # MEDIA_CACHE_MB = "32"   # 可选：Worker 实例内的音视频块缓存上限（4–64，默认 32；每个 Worker 实例内存上限 128MB）
+# GP_UPSTREAM = "auto"   # 可选：读取分片的上游通道 auto / contents / raw（默认 auto）
+# GP_LOG = "1"           # 可选：设为 0 关闭每个文件请求一行的结构化日志（不含 Token / Cookie）

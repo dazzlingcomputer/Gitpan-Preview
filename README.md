@@ -1,7 +1,7 @@
 # Gitpan
 
 
-> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.2b**（音视频 / 缩略图性能优化版）
+> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.3b**（视频播放稳定性与媒体兼容性专项）
 
 
 ## 功能
@@ -29,6 +29,8 @@
 | `TOKEN` | 是 | GitHub API Token | `github_pat_xxxxxxxx` |
 
 | `MEDIA_CACHE_MB` | 否 | Worker 实例内的音视频块缓存上限（4–64，默认 32，单位 MB） | `32` |
+| `GP_UPSTREAM` | 否 | 读取分片的上游通道：`auto`（默认；Contents API 优先，它连续忽略 Range 时再探测 `raw.githubusercontent.com`）/ `contents` / `raw` | `auto` |
+| `GP_LOG` | 否 | 设为 `0` 关闭每个文件请求一行的结构化日志（默认开启，日志不含 Token / Cookie，带 requestId） | `1` |
 
 
 > `PASSWORD` 和 `TOKEN` 是敏感信息，请在 Cloudflare 里设置为 **Secret（密钥）**，不要提交到代码仓库。
@@ -157,14 +159,26 @@ npx wrangler deploy
 
 ### 音频 / 视频预览加速
 
-* **延迟初始化**：预览打开时播放器只加载元数据（`preload=metadata`，视频会显示已缓存的封面作为 poster），点击播放后才开始读取媒体数据；切换文件 / 关闭预览会 `pause()` + 清空 `src` + `load()` + 移除监听器 + 释放 blob 地址，并通知 Service Worker 放弃预读
-* **Service Worker 分段缓存**：把播放器的 Range 请求拆成**与 GitHub 20MB 分片对齐**的 1 / 2 / 4MB 分段（一个分段不会跨两个 GitHub 分片），多线程并发下载并缓存在内存中。参数由设备决定：低内存手机 1MB·2 线程·16MB；普通手机 2MB·3·32MB；普通电脑 2MB·4·48MB；高性能电脑 4MB·6·64MB；省流量 / 慢网络降低并发；“设置 → 预览缓存线程数”可手动覆盖线程数
-* **拖动进度条**：所有分段请求走优先级队列（播放器正在等的 > 向前预读 > 顺序预取）；位置不连续（拖动）时，立刻放弃旧位置上没人等待的预读（排队中的移除、下载中的 `abort`）；同一分段并发请求合并；缓存按播放位置淘汰（已关闭的文件优先，其次是远离播放位置的分段），MP4 头 / 尾元数据分段受保护。MP4 / MOV 预览时会解析 moov 得到**关键帧索引**（时间 + 真实文件字节偏移），拖动时据此提前预取目标关键帧所在分段
+0.1.3b 重构了整条播放链路：**浏览器播放器 → Service Worker → Worker `/api/file` → GitHub**。
+
+* **点击预览立即播放**：点击视频预览时，在用户手势有效期内同步调用 `video.play()`；Promise 的结果被区分处理——`NotAllowedError`（自动播放被拒）显示大号“点击播放”按钮，`AbortError` 忽略，`NotSupportedError` 转为错误。不会为了绕过限制默认静音。可用 `localStorage.gp_autoplay = '0'` 关闭预览时自动播放
+* **播放器状态**：`idle / loading-metadata / loading-first-frame / ready / playing / buffering / seeking / paused / unsupported / error`，每种状态都有明确的界面表现；加载 / 缓冲 / 跳转停留过久会先提示“比平时慢”，再转为带“重试”按钮的错误，**不会无限转圈**
+* **拖动不再重置播放器**：普通 seek 只改 `currentTime`，不会重设 `src`、不会 `load()`；每次拖动有代数（`seekGen`）和播放会话 id（`sid`），连续拖动（10→60→180 秒）只有最后一次有效，过期的 `seeked` / seek 提示 / 迟到的 `release` 都不会影响新会话。只有确实需要恢复媒体管线（网络 / 解码错误且元数据已就绪）才会受控重建，最多 2 次并保留目标时间
+* **Service Worker 分段缓存（v3）**：把播放器的 Range 请求拆成与 GitHub 20MB 分片对齐的 1 / 2 / 4MB 分段并发下载。**响应只包含已经在内存里的数据**（先等第一个分段，再返回一个有界的 206，浏览器按 Content-Range 继续请求），响应头发出后不会再因为后续分段失败被掐断；失败时的兜底是**有界直连**，不再原样转发 `bytes=0-`。优先级：当前位置 > 拖动目标 > 即将播放 > 普通预读 > 远距离；低优先级最多占 并发-1 个槽位；预读窗口按码率 / 下载速度自适应；缓存按播放位置淘汰，严格不超过上限
+* **编码兼容性**：解析 MP4 的 `stsd`（`avcC` / `hvcC` / `av1C` / `vpcC` / `colr`）得到 RFC 6381 编码串、位深、HDR，再用 `MediaCapabilities.decodingInfo`（带分辨率 / 位深 / HDR）和 `canPlayType` 评估。HEVC 视频在不支持的浏览器上“只有声音”时，会立即显示明确的提示（编码、10-bit / HDR 说明、可行的解决办法），声音继续播放，可选“仅播放音频”，并保留封面、文件信息和下载按钮。**Gitpan 不转码**，也不会声称改个 MIME 就能把 HEVC 变成 H.264
+* **MP4 解析**：支持 moov 在文件头 / 尾（只读各层盒子头，再读 moov 本身）、64 位偏移（`co64`）、`ctts` 版本 0（无符号）/ 1（有符号）；moov 超过 16MB、样本表被截断 / 前后不一致 / 偏移超出文件时放弃关键帧索引（说明原因），绝不给出错误的定位
 * **Fast Start 提示**：moov 在文件末尾且文件 > 50MB 时，预览顶部会提示可用 `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4` 重排（不重新编码、不改变画质；Gitpan 不会自动转换任何文件）
-* **Worker 端块缓存**：Range ≤ 8MB 的请求先查块缓存（L1：Worker 实例内存 256KB 块，LRU，默认 32MB；L2：Cache API，仅自定义域名可用，启动时自动探测），缺失的块合并成**一次带 Range 的 GitHub 请求**（GitHub Contents API 支持 Range）；同一块并发请求只向 GitHub 取一次；响应结束 / 客户端取消时释放，所有等待者离开后未完成的上游请求会被取消
-* Service Worker 不可用（例如非 https 域名、浏览器禁用）时，会自动退回普通播放，功能不受影响
+* **Worker `/api/file`**：
+  * **先校验再发响应头**：小范围读取在所有数据块就绪后才发出 206；上游失败会变成带 `X-Gp-Req` 的 502 / 504 JSON 错误，而不是半途掐断的流（这是 `ERR_HTTP2_PROTOCOL_ERROR` 的主要修复）
+  * **上游 Range 校验**：206 必须带与请求完全一致的 `Content-Range`；200（上游忽略 Range）只在核对 `Content-Length` 后才作为“读取并丢弃前缀”的受控回退，原因被记录；绝不把 200 包装成 206；`Content-Range` 不符 / 分片大小与索引不符 / 416 都直接报错、不缓存
+  * **开放式 Range 有界**：内联播放的 `bytes=0-` 只返回 2MB 的 206（合法的部分响应），所以即使请求绕过了 SW（缩略图 `<video>`、SW 不可用）也不会触发整文件长流；下载（`dl=1`）不受影响
+  * **块缓存**：Range ≤ 8MB 走块缓存（L1 实例内存 256KB 块 + 可探测的 L2 Cache API，键带版本号），缺失块合并为一次上游 Range 请求；并发合并；一个消费者取消不影响其他消费者，所有消费者都离开后才中止上游，被中止的读取立刻从 in-flight 表摘除（新请求不会加入已中止的读取）
+  * **旧文件兼容**：旧索引缺少分片大小 `k` 时自动补全（单分片用文件大小，多分片向上游探测第 0 片），无需重新上传
+  * **瞬时错误**：有限次数（3 次）指数退避 + 随机抖动，尊重 `Retry-After`；404（刚提交的内容尚未同步）也会重试；权限 / 参数类错误不重试
+* **requestId 与日志**：页面（`pg*`）、Service Worker（`sw*`）、Worker 日志（`rid`）使用同一个 id（`X-Gp-Req` 请求头 / 响应头）。Worker 每个文件请求输出一行 JSON（范围、上游范围 / 状态 / Content-Range / Content-Length、接收 / 有用 / 丢弃 / 下发字节、耗时、缓存、回退原因、取消、异常），不含 Token / Cookie
+* **字节统计分四个口径**：`upstreamReceivedBytes`（从上游实际读到的，含被丢弃的前缀）、`usefulBytes`、`discardedBytes`、`downstreamBytes`（写给浏览器的）。上游忽略 Range 时被丢弃的字节也会计入接收量
 * 音量与静音状态会自动记住，下次播放音频 / 视频时沿用（仅当前设备）
-* **性能诊断**：“设置 → 存储 → 性能诊断”可查看本次访问的缩略图耗时 / 命中率、播放器首帧 / 拖动恢复耗时、Service Worker 与 Worker 的缓存命中率和上游读取量
+* **性能诊断**：“设置 → 存储 → 性能诊断”可查看缩略图、播放器（含 `play()` 结果、waiting 次数、各事件时间）、页面请求有多少经过了 Service Worker、SW（分段 / 预读命中 / 兜底直连 / 绕过原因 / 活动任务 / 追踪）、Worker（四个字节口径 / Range 成功与回退原因 / 取消 / 流式失败）。
 
 ### 文件列表排序
 
@@ -290,8 +304,10 @@ gitpan/
 ├── worker.js          完整的 Worker（后端 API + 前端页面 + Service Worker 脚本，单文件，可直接粘贴到控制台）
 ├── wrangler.toml      wrangler 配置
 ├── package.json
-├── PERFORMANCE.md     0.2.0 性能优化说明、测试报告与前后对比
-├── tests/             自动化测试（Node，无需额外依赖）：npm test
+├── tests/             自动化测试：npm test（Node 单元 / 集成测试无需额外依赖；真实浏览器测试需要 playwright-core）
+│   ├── helpers/       假 GitHub、Worker 加载器、SW 夹具
+│   ├── e2e/           真实 Chromium + 真实 SW + 真实 Worker 代码
+│   └── make-samples.sh  用 FFmpeg 生成 H.264 / HEVC / VP9 / moov 头尾 / 多音轨 / 长视频 / 大文件样本
 ├── .dev.vars.example  本地开发环境变量示例
 ├── UPDATE.md          版本更新说明
 └── README.md
@@ -327,6 +343,20 @@ gitpan/
 
 ## 更新日志
 
+### 0.1.3b
+
+**视频播放稳定性与媒体兼容性专项重构**
+
+* **HTTP/2 协议错误**：`/api/file` 以前先发出 206 响应头、再异步读取上游，上游一失败只能中途 abort 流（浏览器：`ERR_HTTP2_PROTOCOL_ERROR`）；现在全部数据块就绪后才发响应头，失败变成带 requestId 的 502 / 504
+* **整文件长流**：缩略图 `<video>` 直链和 SW 兜底都会发 `bytes=0-`，Worker 会把整个文件流出去；现在开放式 Range 只返回 2MB 的有界 206，SW 兜底改为有界直连
+* **上游 Range**：校验 `Content-Range` / `Content-Length`；忽略 Range 时受控回退并记录原因，顺带缓存后续一小段；连续忽略时探测备用通道（`raw.githubusercontent.com`）
+* **播放器**：状态机 + 会话 id + 拖动代数；点击预览立即 `play()`；自动播放被拒显示“点击播放”；加载 / 缓冲 / 跳转有明确文字，超时转为可重试的错误；不再因为一次媒体错误就把 `src` 重置成直连地址并丢失位置
+* **Service Worker v3**：有界 206、优先级与预留槽位、速度自适应预读、失败兜底、requestId、会话隔离、完整统计
+* **HEVC**：解析 `hvcC` / `colr` 得到编码串 / 位深 / HDR，`MediaCapabilities` + `canPlayType` 评估；只有声音时给出明确提示，不转码
+* **MP4 解析**：完整性校验、`ctts` 版本、moov 上限、多轨道信息
+* **旧视频**：旧索引缺少分片大小自动补全；缓存版本升级（L2 键带版本、关键帧缓存 `kf1` → `kf2`），旧缓存自动失效且不会无限重复下载
+* **缩略图**：页面端读取对瞬时错误指数退避 + 抖动重试；视频预览打开期间暂停启动新的缩略图任务；`ImageBitmap` 均在 `finally` 释放
+* **诊断**：统一的 requestId；字节四个口径；页面 / SW / Worker 三层统计；`/api/media-stats` 增加追踪与回退原因
 
 ### 0.1.2b
 

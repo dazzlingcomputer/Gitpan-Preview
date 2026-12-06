@@ -1,5 +1,5 @@
 /*!
- * Gitpan 0.1.2b
+ * Gitpan 0.1.3b
  * 以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上。
  *
  * 环境变量：
@@ -11,7 +11,7 @@
  *
  * 本文件是完整的单文件 Worker（后端 + 前端页面），可直接粘贴到 Cloudflare 控制台部署。
  */
-const VERSION = '0.1.2b';
+const VERSION = '0.1.3b';
 const CHUNK = 20 * 1024 * 1024; // 分片大小：20MB
 const ROOT = 'root';
 const GH = 'https://api.github.com';
@@ -456,35 +456,171 @@ const RAW_ACCEPT = 'application/vnd.github.raw+json';
 const MEDIA = {
   BLK: 256 * 1024, // 块大小（与前端读取封面的窗口对齐）
   MAX_RANGE: 8 * 1024 * 1024, // 不超过该长度的 Range 才走块缓存
+  OPEN_RANGE: 2 * 1024 * 1024, // 内联播放的开放式 / 超大 Range（bytes=0-）只返回这么多（合法的 206 部分响应），避免整文件长流；视频缩略图只需要文件头 / 尾的元数据，2MB 足够
   SB: 4, // L2 以 4 个块（1MB）为一个单位
+  CACHE_VER: 3, // 缓存版本：变更后 L2 旧条目自动失效（键里带版本号）
   L2_TTL: 6 * 3600, // L2 条目最长保留 6 小时（Cache API 本身也不保证长期保留）
-  L2_HOST: 'https://cache.gitpan.internal/m/',
+  L2_HOST: 'https://cache.gitpan.internal/m3/',
+  READY_MS: 30000, // 响应头发出前，等待全部数据块就绪的上限；超时返回 504 而不是半途中断
+  RETRY: { max: 3, base: 300, cap: 4000 }, // 上游瞬时错误：有限次数指数退避 + 随机抖动
+  BAD_MS: 10 * 60 * 1000, // 某上游通道“忽略 Range”后，多久内不再探测
+  FALLBACK_AHEAD: 2 * 1024 * 1024, // 上游忽略 Range 时：既然已经在读整片，顺带缓存目标之后的这一小段
+  TRACE_MAX: 200,
 };
-/** 运行统计（仅当前 Worker 实例，重启即清零；GET /api/media-stats 查看） */
+/**
+ * 运行统计（仅当前 Worker 实例，重启即清零；GET /api/media-stats 查看）。
+ * 字节口径（四个数字互相独立，不会互相冒充）：
+ *   upBytes      upstreamReceivedBytes：Worker 从上游实际读到的字节（包含被丢弃的前缀；cancel 之后上游在途的数据读不到，会略有低估）
+ *   upUseful     usefulBytes：真正用于响应 / 写入缓存的字节
+ *   upDiscarded  discardedBytes：读到之后被丢弃的字节（上游忽略 Range 时的前缀、超出需要的尾部）
+ *   downBytes    downstreamBytes：实际写给浏览器的字节（只统计写入成功的）
+ */
 const mstat = {
-  since: Date.now(), api: 0, up: 0, upRange: 0, upFull: 0, upRetry: 0, upBytes: 0,
+  since: Date.now(), api: 0, up: 0, upRange: 0, upFull: 0, upRetry: 0, upErr: 0, upRaw: 0,
+  upBytes: 0, upUseful: 0, upDiscarded: 0, downBytes: 0,
   l1Hit: 0, l1Miss: 0, l1Join: 0, l2Hit: 0, l2Miss: 0, l2Put: 0, aborted: 0, evict: 0, reqCached: 0, reqStream: 0,
+  reqClamped: 0, reqTotal: 0, preflightFail: 0, streamFail: 0, streamCancel: 0, legacyProbe: 0, fullPrefetch: 0,
+  reasons: {}, // 回退 / 失败原因 → 次数
 };
-async function fetchChunk(env, branch, id, i) {
-  for (let a = 0; a < 3; a++) {
-    mstat.api++;
-    const res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), {
-      headers: ghHeaders(env, { Accept: RAW_ACCEPT }),
-    });
-    if (res.ok) return res;
-    if (res.status >= 500 || res.status === 429 || res.status === 404) {
-      await res.body?.cancel();
-      await sleep(500 * (a + 1)); // 404 也重试：刚提交的内容可能尚未同步到读取节点
-      if (res.status === 404 && a === 2) throw new HttpError(404, '文件分片不存在或尚未同步，请稍后重试');
+const bump = (reason) => {
+  if (!(reason in mstat.reasons) && Object.keys(mstat.reasons).length >= 40) return;
+  mstat.reasons[reason] = (mstat.reasons[reason] || 0) + 1;
+};
+/* ---------- 请求追踪：requestId 贯穿 浏览器 → Service Worker → Worker（不记录 Token / Authorization / Cookie） ---------- */
+const traces = [];
+const RID_RE = /^[A-Za-z0-9._-]{4,64}$/;
+function newRq(request, e, kind) {
+  let id = request.headers.get('X-Gp-Req') || '';
+  if (!RID_RE.test(id)) id = 'wk-' + newId().slice(0, 10);
+  return {
+    id, t0: Date.now(), fid: e ? e.id : '', rg: request.headers.get('Range') || '', kind: kind || '', up: [],
+    recv: 0, useful: 0, discarded: 0, down: 0, status: 0, cache: '', fb: '', cancelled: false, err: '', done: false,
+  };
+}
+/** 结束一个请求：写入追踪环形缓冲区，并输出一行不含敏感信息的 JSON 日志（env.GP_LOG = '0' 可关闭日志行） */
+function finishRq(env, rq, patch) {
+  if (rq.done) return;
+  rq.done = true;
+  if (patch) Object.assign(rq, patch);
+  const rec = {
+    rid: rq.id, fid: rq.fid, rg: rq.rg, st: rq.status, kind: rq.kind, ms: Date.now() - rq.t0,
+    cache: rq.cache, fb: rq.fb, cancelled: rq.cancelled, err: rq.err,
+    recv: rq.recv, useful: rq.useful, discarded: rq.discarded, down: rq.down,
+    up: rq.up.slice(0, 6).map((u) => ({ mode: u.mode, rg: u.rg, st: u.st, cr: u.cr, cl: u.cl, ce: u.ce, a: u.a, err: u.err })),
+  };
+  traces.push(rec);
+  if (traces.length > MEDIA.TRACE_MAX) traces.shift();
+  if (!env || env.GP_LOG !== '0') { try { console.log(JSON.stringify({ gp: 'file', ...rec })); } catch (_) {} }
+}
+function herr(status, message, code, headers) {
+  const e = new HttpError(status, message, headers);
+  e.code = code || '';
+  return e;
+}
+const cancelErr = () => { const e = herr(499, '已取消', 'cancelled'); e.cancelled = true; return e; };
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+}
+/** 指数退避 + 随机抖动（0.5–1 倍）；尊重 Retry-After（最多等 5 秒） */
+function retryDelay(a, res) {
+  let d = Math.min(MEDIA.RETRY.cap, MEDIA.RETRY.base * 2 ** a);
+  const ra = res ? parseInt(res.headers.get('retry-after'), 10) : 0;
+  if (ra > 0) d = Math.max(d, Math.min(ra * 1000, 5000));
+  return Math.round(d * (0.5 + Math.random() * 0.5));
+}
+function transient(res) {
+  const s = res.status;
+  if (s >= 500 || s === 429 || s === 408) return true;
+  return s === 403 && (res.headers.get('retry-after') || res.headers.get('x-ratelimit-remaining') === '0'); // 次级限流
+}
+const cancelBody = (res) => { try { res.body && res.body.cancel().catch(() => {}); } catch (_) {} };
+
+/**
+ * 旧索引兼容：很早的版本写入的索引可能没有分片大小 k。没有 k 时 Math.floor(start / undefined) 是 NaN，
+ * 循环不会执行，响应体是空的，却声明了 Content-Length —— 这会让浏览器报 ERR_HTTP2_PROTOCOL_ERROR。
+ * 这里补全 k：单分片文件直接用文件大小；多分片文件向上游探测第 0 片的真实大小（结果按文件 ID 缓存）。
+ */
+const legacyK = new Map();
+async function entryOf(env, e, rq) {
+  if (!Number.isSafeInteger(e.s) || e.s < 0) throw herr(500, '索引中的文件大小无效（' + String(e.s) + '），请联系管理员检查 .gitpan/index.json', 'bad-size');
+  if (Number.isSafeInteger(e.k) && e.k > 0) return e;
+  let k = legacyK.get(e.id);
+  if (!k) {
+    mstat.legacyProbe++;
+    bump('legacy-no-k');
+    if (rq) rq.fb = rq.fb || 'legacy-no-k';
+    if (e.s <= CHUNK) k = Math.max(e.s, 1);
+    else {
+      try {
+        const branch = await getBranch(env);
+        const r = await probeShard(env, branch, e.id, 0);
+        k = r > 0 ? r : CHUNK;
+      } catch (_) { k = CHUNK; }
+    }
+    remember(legacyK, e.id, k, 200);
+  }
+  return { ...e, k };
+}
+/** 读取第 i 片的真实大小（Range: bytes=0-0 → Content-Range 总长；上游忽略 Range 时用 Content-Length 并立即取消） */
+async function probeShard(env, branch, id, i) {
+  mstat.api++;
+  const res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), {
+    headers: ghHeaders(env, { Accept: RAW_ACCEPT, Range: 'bytes=0-0' }),
+  });
+  try {
+    if (res.status === 206) { const m = /\/(\d+)\s*$/.exec(res.headers.get('Content-Range') || ''); return m ? +m[1] : 0; }
+    if (res.ok) return parseInt(res.headers.get('Content-Length'), 10) || 0;
+    return 0;
+  } finally { cancelBody(res); }
+}
+
+/**
+ * 读取整个分片 i（ZIP / 大范围下载使用）。瞬时错误做有限次数的指数退避重试；
+ * 如果声明了 Content-Length 就与索引推算的分片长度核对，不一致直接报错（而不是发出一个注定被截断的响应）。
+ */
+async function fetchChunk(env, branch, id, i, expect, rq) {
+  let last;
+  for (let a = 0; a < MEDIA.RETRY.max; a++) {
+    mstat.api++; mstat.up++;
+    if (a) mstat.upRetry++;
+    const u = { mode: 'contents', rg: 'full', a };
+    if (rq && rq.up.length < 8) rq.up.push(u);
+    let res;
+    try {
+      res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), { headers: ghHeaders(env, { Accept: RAW_ACCEPT }) });
+    } catch (err) {
+      u.err = 'net:' + String(err && err.message).slice(0, 80);
+      last = herr(502, '连接 GitHub 失败', 'upstream-network');
+      await sleep(retryDelay(a));
       continue;
     }
+    u.st = res.status; u.cl = res.headers.get('content-length') || ''; u.ce = res.headers.get('content-encoding') || '';
+    if (res.ok) {
+      const cl = parseInt(u.cl, 10);
+      if (expect && !u.ce && cl && cl !== expect) {
+        cancelBody(res); mstat.upErr++; bump('shard-size-mismatch');
+        throw herr(502, '分片 ' + i + ' 的实际大小（' + cl + '）与索引（' + expect + '）不符，文件可能由异常流程写入', 'shard-size-mismatch');
+      }
+      return res;
+    }
+    if (transient(res) || res.status === 404) {
+      cancelBody(res);
+      last = res.status === 404 ? herr(404, '文件分片不存在或尚未同步，请稍后重试', 'shard-missing') : herr(res.status === 429 ? 429 : 502, 'GitHub 暂时不可用（' + res.status + '）', 'upstream-' + res.status, res.status === 429 ? { 'Retry-After': '2' } : undefined);
+      await sleep(retryDelay(a, res));
+      continue;
+    }
+    mstat.upErr++;
     throw ghError(res, await res.json().catch(() => ({})));
   }
-  throw new HttpError(502, '读取分片失败');
+  mstat.upErr++;
+  throw last || herr(502, '读取分片失败', 'upstream');
 }
 /** 顺序读取整个分片 i（ZIP 打包使用；[from,to] 范围外的数据会被丢弃，ZIP 总是读取完整分片） */
 async function* chunkParts(env, branch, e, i, from, to) {
-  const res = await fetchChunk(env, branch, e.id, i);
+  const res = await fetchChunk(env, branch, e.id, i, Math.min(e.k, e.s - i * e.k));
   const reader = res.body.getReader();
   let pos = 0;
   try {
@@ -494,9 +630,10 @@ async function* chunkParts(env, branch, e, i, from, to) {
       const vs = pos, ve = pos + value.length;
       pos = ve;
       mstat.upBytes += value.length;
-      if (ve <= from) continue;
-      if (vs > to) break;
+      if (ve <= from) { mstat.upDiscarded += value.length; continue; }
+      if (vs > to) { mstat.upDiscarded += value.length; break; }
       const a = Math.max(from - vs, 0), b = Math.min(to + 1 - vs, value.length);
+      mstat.upUseful += b - a; mstat.upDiscarded += value.length - (b - a);
       yield a === 0 && b === value.length ? value : value.subarray(a, b);
       if (ve > to) break;
     }
@@ -504,36 +641,132 @@ async function* chunkParts(env, branch, e, i, from, to) {
     try { await reader.cancel(); } catch (_) {}
   }
 }
+
+/* ---------- 上游通道：contents（GitHub Contents API raw，默认）/ raw（raw.githubusercontent.com） ---------- */
+const upMode = { contents: { badUntil: 0, reason: '', streak: 0 }, raw: { badUntil: 0, reason: '', streak: 0 } };
 /**
- * 读取分片 i 的 [rs, re]（含）字节。GitHub Contents API（raw）支持 Range，会返回 206 + Content-Range。
- * 如果上游忽略了 Range（返回 200 整个分片），返回 skip = rs，调用方读取时需要先丢弃前 skip 字节。
+ * 通道顺序。环境变量 GP_UPSTREAM：auto（默认：contents 优先；它连续忽略 Range 时再探测 raw）/ contents / raw。
+ * 所有通道都被标记为“忽略 Range”时不再探测（避免每个请求都多花一次请求），直接走受控的整片回退，BAD_MS 之后重新探测。
  */
-async function fetchChunkRange(env, branch, id, i, rs, re, signal) {
-  const url = repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch));
-  for (let a = 0; a < 3; a++) {
-    mstat.api++; mstat.up++;
+function upstreamModes(env) {
+  const pref = String(env.GP_UPSTREAM || 'auto').toLowerCase();
+  if (pref === 'contents') return ['contents'];
+  if (pref === 'raw') return ['raw', 'contents'];
+  const now = Date.now();
+  const order = ['contents', 'raw'].filter((m) => upMode[m].badUntil < now);
+  return order.length ? order : ['contents'];
+}
+function upstreamUrl(env, mode, branch, id, i) {
+  const p = chunkPath(id, i);
+  if (mode === 'raw') return 'https://raw.githubusercontent.com/' + repoSlug(env) + '/' + encodeURI(branch) + '/' + p;
+  return repoUrl(env, '/contents/' + p + '?ref=' + encodeURIComponent(branch));
+}
+function upstreamHeaders(env, mode, range) {
+  if (mode === 'raw') return { Authorization: 'token ' + String(env.TOKEN || '').trim(), 'User-Agent': 'Gitpan', Range: range };
+  return ghHeaders(env, { Accept: RAW_ACCEPT, Range: range });
+}
+function markIgnored(mode, ignored) {
+  const m = upMode[mode];
+  if (!ignored) { m.streak = 0; return; }
+  m.streak++;
+  if (m.streak >= 2) { m.badUntil = Date.now() + MEDIA.BAD_MS; m.reason = 'range-ignored'; }
+}
+/**
+ * 向某个通道请求 [rs, re]（分片内偏移，含）。返回 { res, skip, mode, range }：
+ *   range = true  → 上游返回 206，且 Content-Range 与请求完全一致（已校验），skip = 0
+ *   range = false → 上游忽略 Range 返回 200（已核对 Content-Length），skip = rs（调用方读取时先丢弃前 rs 字节）
+ * 绝不把 200 当成 206；Content-Range 不一致、分片大小与索引不符、416 都直接报错（带 code），不缓存、不拼接。
+ */
+async function tryUpstream(env, mode, branch, id, i, rs, re, clen, signal, rq) {
+  const url = upstreamUrl(env, mode, branch, id, i), range = 'bytes=' + rs + '-' + re;
+  let last;
+  for (let a = 0; a < MEDIA.RETRY.max; a++) {
+    if (signal && signal.aborted) throw cancelErr();
+    if (mode === 'contents') mstat.api++; else mstat.upRaw++;
+    mstat.up++;
     if (a) mstat.upRetry++;
-    const res = await fetch(url, { headers: ghHeaders(env, { Accept: RAW_ACCEPT, Range: 'bytes=' + rs + '-' + re }), signal });
-    if (res.status === 206) {
-      const m = /^bytes (\d+)-(\d+)\//.exec(res.headers.get('Content-Range') || '');
-      if (m && +m[1] === rs) { mstat.upRange++; return { res, skip: 0 }; }
-      await res.body?.cancel();
-      throw new HttpError(502, '上游 Range 响应异常');
-    }
-    if (res.ok) { mstat.upFull++; return { res, skip: rs }; } // 上游忽略 Range：回退为“读取并丢弃前缀”
-    if (res.status >= 500 || res.status === 429 || res.status === 404) {
-      await res.body?.cancel();
-      if (signal && signal.aborted) throw new HttpError(499, '已取消');
-      await sleep(500 * (a + 1));
-      if (res.status === 404 && a === 2) throw new HttpError(404, '文件分片不存在或尚未同步，请稍后重试');
+    const u = { mode, rg: range, a };
+    if (rq.up.length < 8) rq.up.push(u);
+    let res;
+    try {
+      res = await fetch(url, { headers: upstreamHeaders(env, mode, range), signal });
+    } catch (err) {
+      if (signal && signal.aborted) throw cancelErr();
+      u.err = 'net:' + String((err && err.message) || err).slice(0, 80);
+      last = herr(502, '连接 GitHub 失败', 'upstream-network');
+      await sleepAbortable(retryDelay(a), signal);
       continue;
     }
+    u.st = res.status; u.cr = res.headers.get('content-range') || ''; u.cl = res.headers.get('content-length') || ''; u.ce = res.headers.get('content-encoding') || '';
+    if (res.status === 206) {
+      const m = /^bytes (\d+)-(\d+)\/(\d+|\*)\s*$/.exec(u.cr);
+      if (!m || +m[1] !== rs || +m[2] !== re || (m[3] !== '*' && +m[3] !== clen)) {
+        cancelBody(res); mstat.upErr++; bump('range-mismatch'); u.err = 'content-range-mismatch';
+        throw herr(502, '上游返回的 Content-Range（' + (u.cr || '无') + '）与请求（' + range + '，按索引推算的分片长度 ' + clen + '）不一致；如果只有旧文件出现，说明索引里的文件大小与实际分片不符', 'range-mismatch');
+      }
+      markIgnored(mode, false);
+      return { res, skip: 0, mode, range: true };
+    }
+    if (res.status === 200) {
+      const cl = parseInt(u.cl, 10);
+      if (!u.ce && cl && cl !== clen) {
+        cancelBody(res); mstat.upErr++; bump('shard-size-mismatch'); u.err = 'shard-size-mismatch';
+        throw herr(502, '分片 ' + i + ' 的实际大小（' + cl + '）与索引（' + clen + '）不符，文件可能由异常流程写入', 'shard-size-mismatch');
+      }
+      markIgnored(mode, true);
+      return { res, skip: rs, mode, range: false };
+    }
+    if (res.status === 416) {
+      cancelBody(res); mstat.upErr++; bump('range-unsatisfiable'); u.err = '416';
+      throw herr(502, '上游报告请求范围超出分片大小（索引中的文件大小可能与实际分片不一致）', 'range-unsatisfiable');
+    }
+    if (transient(res) || res.status === 404) {
+      cancelBody(res);
+      last = res.status === 404 ? herr(404, '文件分片不存在或尚未同步，请稍后重试', 'shard-missing') : herr(res.status === 429 ? 429 : 502, 'GitHub 暂时不可用（' + res.status + '）', 'upstream-' + res.status, res.status === 429 ? { 'Retry-After': '2' } : undefined);
+      await sleepAbortable(retryDelay(a, res), signal);
+      continue;
+    }
+    mstat.upErr++;
     throw ghError(res, await res.json().catch(() => ({})));
   }
-  throw new HttpError(502, '读取分片失败');
+  mstat.upErr++;
+  bump(last && last.code ? last.code : 'upstream');
+  throw last || herr(502, '读取分片失败', 'upstream');
 }
-/** 从上游响应中取出恰好 want 字节（先丢弃 skip 字节），依次回调 onData（可返回 Promise 以实现背压） */
-async function drain(res, skip, want, onData) {
+/**
+ * 读取分片 i 的 [rs, re]：按通道顺序尝试，优先使用真正支持 Range 的通道。
+ * 所有通道都忽略 Range 时，使用第一个通道的 200 响应做“读取并丢弃前缀”的受控回退，并记录原因（rq.fb / mstat.reasons）。
+ */
+async function openUpstream(env, branch, id, i, rs, re, clen, signal, rq) {
+  const modes = upstreamModes(env);
+  let kept = null, lastErr = null;
+  for (let mi = 0; mi < modes.length; mi++) {
+    let r;
+    try { r = await tryUpstream(env, modes[mi], branch, id, i, rs, re, clen, signal, rq); }
+    catch (err) {
+      // 只有“通道本身表现异常”（Content-Range 不符 / 网络 / 5xx / 限流）才改走另一个通道；404、分片大小不符、权限问题换通道也一样，直接报错
+      const other = /^(range-mismatch|upstream-)/.test(err.code || '');
+      if (err.cancelled || !other || mi === modes.length - 1 && !kept) { if (kept) cancelBody(kept.res); throw err; }
+      if (kept) { upMode[modes[mi]].badUntil = Date.now() + MEDIA.BAD_MS; upMode[modes[mi]].reason = err.code || 'error'; break; } // 备用通道失败：沿用已有的 200
+      lastErr = err;
+      continue;
+    }
+    if (r.range) { if (kept) cancelBody(kept.res); mstat.upRange++; return r; }
+    if (!kept) kept = r; else cancelBody(r.res);
+  }
+  if (kept) {
+    mstat.upFull++;
+    bump('range-ignored');
+    rq.fb = rq.fb || 'range-ignored:' + kept.mode;
+    return kept;
+  }
+  throw lastErr || herr(502, '读取分片失败', 'upstream');
+}
+/**
+ * 从上游响应中取出恰好 want 字节（先丢弃 skip 字节），依次回调 onData（可返回 Promise 以实现背压）。
+ * 统计：读到的全部字节 → upBytes（接收）；用于响应的 → upUseful；其余 → upDiscarded。
+ */
+async function drain(res, skip, want, onData, rq) {
   const reader = res.body.getReader();
   let toSkip = skip, got = 0;
   try {
@@ -541,21 +774,28 @@ async function drain(res, skip, want, onData) {
       const { done, value } = await reader.read();
       if (done) break;
       let v = value;
+      mstat.upBytes += v.length;
+      if (rq) rq.recv += v.length;
       if (toSkip > 0) {
         const cut = Math.min(toSkip, v.length);
         toSkip -= cut;
+        mstat.upDiscarded += cut; if (rq) rq.discarded += cut;
         v = v.subarray(cut);
         if (!v.length) continue;
       }
-      if (v.length > want - got) v = v.subarray(0, want - got);
+      if (v.length > want - got) {
+        const extra = v.length - (want - got);
+        mstat.upDiscarded += extra; if (rq) rq.discarded += extra;
+        v = v.subarray(0, want - got);
+      }
       got += v.length;
-      mstat.upBytes += v.length;
+      mstat.upUseful += v.length; if (rq) rq.useful += v.length;
       await onData(v);
     }
   } finally {
     try { await reader.cancel(); } catch (_) {}
   }
-  if (got < want) throw new HttpError(502, '上游返回的数据不完整');
+  if (got < want) throw herr(502, '上游返回的数据不完整（需要 ' + want + ' 字节，只收到 ' + got + '）', 'short-body');
 }
 
 /* ---------- L1：Worker 实例内存块缓存 ---------- */
@@ -597,7 +837,11 @@ function purgeMedia(ids) {
   }
 }
 const newLease = () => ({ pinned: [], runs: new Set(), released: false });
-/** 释放租约：解除 pin；没有任何等待者的未完成上游请求会被取消 */
+/**
+ * 释放租约：解除 pin；没有任何等待者的未完成上游请求会被取消。
+ * 被取消的 run 立刻把自己未完成的块从 flying 摘掉 —— 否则在“取消已发出、失败尚未传播”的间隙里，
+ * 新来的消费者会加入这个已经被中止的 run，并因为别人的取消而失败（共享读取被一个消费者误伤）。
+ */
 function leaseRelease(L) {
   if (L.released) return;
   L.released = true;
@@ -608,7 +852,14 @@ function leaseRelease(L) {
   L.pinned = [];
   for (const r of L.runs) {
     r.refs--;
-    if (r.refs <= 0 && !r.done) { r.ac.abort(); mstat.aborted++; }
+    // 需要的块都已完成时（只剩“顺带缓存”的尾部读取）不中止：它有上限，并且能让下一个顺序请求命中缓存
+    if (r.refs <= 0 && !r.done && !r.aborted && r.bl.some((b) => !b.fl.settled)) {
+      r.aborted = true;
+      for (const b of r.bl) if (!b.fl.settled && flying.get(b.key) === b.fl) flying.delete(b.key);
+      r.ac.abort();
+      mstat.aborted++;
+      if (r.rq) r.rq.cancelled = true;
+    }
   }
   L.runs.clear();
   l1Trim();
@@ -631,13 +882,13 @@ function l2Open() {
   })();
   return l2p;
 }
-const l2Key = (env, e, ci, sb) => new Request(MEDIA.L2_HOST + encodeURIComponent(repoSlug(env).toLowerCase()) + '/' + e.id + '/' + ci + '/' + sb);
+const l2Key = (env, e, ci, sb) => new Request(MEDIA.L2_HOST + encodeURIComponent(repoSlug(env).toLowerCase()) + '/' + e.id + '/' + e.s + '/' + ci + '/' + sb);
 
 /**
  * 为“分片 ci 的 [from,to]”规划块：命中 L1 的直接取用，正在下载的加入等待，其余连续缺失的块合成 run 启动一次上游请求。
  * 返回 [{ j, p }]，p 解析为该块的字节（Uint8Array，只读，不要修改）。
  */
-function planBlocks(env, ctx, e, ci, from, to, lease) {
+function planBlocks(env, ctx, e, ci, from, to, lease, rq) {
   const BLK = MEDIA.BLK, clen = Math.min(e.k, e.s - ci * e.k);
   const j0 = Math.floor(from / BLK), j1 = Math.floor(to / BLK);
   const out = [], runs = [];
@@ -653,7 +904,7 @@ function planBlocks(env, ctx, e, ci, from, to, lease) {
       continue;
     }
     const fl = flying.get(key);
-    if (fl) { // 已有请求正在下载这个块：合并
+    if (fl && !fl.run.aborted) { // 已有请求正在下载这个块：合并
       fl.waiters.add(lease);
       if (!lease.runs.has(fl.run)) { lease.runs.add(fl.run); fl.run.refs++; }
       out.push({ j, p: fl.p });
@@ -664,7 +915,7 @@ function planBlocks(env, ctx, e, ci, from, to, lease) {
     nf.p = new Promise((res, rej) => { nf.resolve = res; nf.reject = rej; });
     nf.p.catch(() => {}); // 没有等待者时不产生 unhandled rejection
     if (!run || run.bl[run.bl.length - 1].j !== j - 1) {
-      run = { bl: [], refs: 1, ac: new AbortController(), done: false };
+      run = { bl: [], refs: 1, ac: new AbortController(), done: false, aborted: false, rq };
       runs.push(run);
     }
     run.bl.push({ j, key, fl: nf });
@@ -695,7 +946,7 @@ function failRun(run, err) {
   }
 }
 async function loadRun(env, ctx, e, ci, run, clen) {
-  const BLK = MEDIA.BLK, SB = MEDIA.SB, bl = run.bl;
+  const BLK = MEDIA.BLK, SB = MEDIA.SB, bl = run.bl, rq = run.rq;
   const blen = (j) => Math.min(BLK, clen - j * BLK);
   try {
     let next = 0;
@@ -710,7 +961,7 @@ async function loadRun(env, ctx, e, ci, run, clen) {
       let data = null;
       try {
         const r = await cache.match(l2Key(env, e, ci, sb));
-        if (r) { const u = new Uint8Array(await r.arrayBuffer()); if (u.length === want) data = u; }
+        if (r) { const u = new Uint8Array(await r.arrayBuffer()); if (u.length === want) data = u; } // 长度不符 = 损坏 / 不完整，当作未命中
       } catch (_) {}
       if (!data) { mstat.l2Miss++; break; }
       mstat.l2Hit++;
@@ -721,18 +972,26 @@ async function loadRun(env, ctx, e, ci, run, clen) {
     if (next < bl.length) {
       const branch = await getBranch(env);
       const rs = bl[next].j * BLK, last = bl[bl.length - 1].j, re = Math.min((last + 1) * BLK, clen) - 1;
-      const { res, skip } = await fetchChunkRange(env, branch, e.id, ci, rs, re, run.ac.signal);
-      let q = next, cur = null, fill = 0;
-      await drain(res, skip, re - rs + 1, (v) => {
+      const up = await openUpstream(env, branch, e.id, ci, rs, re, clen, run.ac.signal, rq);
+      // 上游忽略了 Range：已经在读整片，顺带缓存目标之后一小段（有上限），让顺序播放的下一个请求不必再从分片起点读起
+      let reEff = re;
+      if (!up.range) reEff = Math.min(clen - 1, Math.floor((re + MEDIA.FALLBACK_AHEAD) / BLK) * BLK + BLK - 1, re + Math.floor(l1Max / 4));
+      const baseKey = e.id + ':' + ci + ':';
+      let q = next, cur = null, fill = 0, curJ = Math.floor(rs / BLK);
+      await drain(up.res, up.skip, reEff - rs + 1, (v) => {
         let o = 0;
         while (o < v.length) {
-          if (!cur) cur = new Uint8Array(blen(bl[q].j));
+          if (!cur) cur = new Uint8Array(blen(curJ));
           const n = Math.min(cur.length - fill, v.length - o);
           cur.set(v.subarray(o, o + n), fill);
           fill += n; o += n;
-          if (fill === cur.length) { settleBlock(bl[q], cur); q++; cur = null; fill = 0; }
+          if (fill === cur.length) {
+            if (q < bl.length && bl[q].j === curJ) { settleBlock(bl[q], cur); q++; }
+            else if (!l1.has(baseKey + curJ) && !flying.has(baseKey + curJ)) { l1Put(baseKey + curJ, cur, []); mstat.fullPrefetch++; }
+            cur = null; fill = 0; curJ++;
+          }
         }
-      });
+      }, rq);
       // 3) 写入 L2：只写完整、对齐的 1MB 单位（写入失败不影响本次响应）
       if (cache) {
         for (let s = next; s < bl.length; ) {
@@ -759,77 +1018,115 @@ async function loadRun(env, ctx, e, ci, run, clen) {
     run.done = true;
   } catch (err) {
     run.done = true;
+    if (!(err instanceof HttpError)) err = herr(502, '读取上游失败：' + String((err && err.message) || err).slice(0, 120), 'upstream-error');
+    if (rq && !rq.err) rq.err = err.code || String(err.message).slice(0, 80);
     failRun(run, err);
   }
 }
 /** 把 [start,end]（文件内偏移）规划成若干分片内的块读取 */
-function planRange(env, ctx, e, start, end) {
+function planRange(env, ctx, e, start, end, rq) {
   l1Config(env);
   const lease = newLease(), parts = [], k = e.k;
   let hit0 = mstat.l1Hit, miss0 = mstat.l1Miss, join0 = mstat.l1Join;
   for (let ci = Math.floor(start / k); ci <= Math.floor(end / k); ci++) {
     const cs = ci * k, clen = Math.min(k, e.s - cs);
     const from = Math.max(start - cs, 0), to = Math.min(end - cs, clen - 1);
-    parts.push({ from, to, blocks: planBlocks(env, ctx, e, ci, from, to, lease) });
+    parts.push({ from, to, blocks: planBlocks(env, ctx, e, ci, from, to, lease, rq) });
   }
   return { lease, parts, hit: mstat.l1Hit - hit0, join: mstat.l1Join - join0, miss: mstat.l1Miss - miss0 };
 }
-/** 按顺序把块写入响应。写入的是副本：避免运行时在写入后接管（detach）缓存中的 ArrayBuffer。 */
-async function writeRange(plan, writable) {
+/**
+ * 等待计划中的全部块就绪，之后才允许发出响应头。
+ * 这是 ERR_HTTP2_PROTOCOL_ERROR 的主要修复：以前先发 206 响应头、再异步读取上游，上游一旦失败只能中途 abort 流，
+ * 浏览器看到的就是 HTTP/2 协议错误；现在失败会变成带 requestId 的 502 / 504 JSON 错误，调用方（Service Worker）可以按状态码重试。
+ */
+async function readyAll(plan) {
+  const ps = [];
+  for (const part of plan.parts) for (const b of part.blocks) ps.push(b.p);
+  let tm;
+  const timeout = new Promise((_, rej) => { tm = setTimeout(() => rej(herr(504, '读取上游超时', 'ready-timeout', { 'Retry-After': '1' })), MEDIA.READY_MS); });
+  try { await Promise.race([Promise.all(ps), timeout]); } finally { clearTimeout(tm); }
+}
+/** 按顺序把（已就绪的）块写入响应。写入的是副本：避免运行时在写入后接管（detach）缓存中的 ArrayBuffer。 */
+async function writeRange(env, plan, writable, rq, expect) {
   const BLK = MEDIA.BLK;
   const w = writable.getWriter();
+  let written = 0;
   try {
     for (const part of plan.parts) {
       for (const b of part.blocks) {
         const buf = await b.p;
         const bs = b.j * BLK;
         const a = Math.max(part.from - bs, 0), z = Math.min(part.to + 1 - bs, buf.length);
+        if (z - a !== Math.min(part.to + 1, bs + BLK) - Math.max(part.from, bs)) throw herr(500, '缓存块长度异常', 'bad-block');
         await w.write(buf.slice(a, z));
+        written += z - a; mstat.downBytes += z - a; rq.down += z - a;
       }
     }
+    if (written !== expect) throw herr(500, '输出长度与声明不符', 'length-mismatch');
     await w.close();
+    finishRq(env, rq, { status: rq.status });
   } catch (err) {
+    // 响应头已经发出：此时只能中止流。客户端取消属于正常情况，单独计数；其余情况说明数据路径有 bug，必须能在日志里按 requestId 找到。
+    const cancelled = !(err instanceof HttpError);
+    if (cancelled) mstat.streamCancel++; else { mstat.streamFail++; bump('stream-' + (err.code || 'error')); }
     try { await w.abort(err); } catch (_) {}
+    finishRq(env, rq, { cancelled, err: cancelled ? 'client-cancel' : (err.code || err.message) });
   } finally {
     leaseRelease(plan.lease);
   }
 }
-/** 把文件 [start,end] 字节顺序写入 writable（流式，不缓冲）。完整分片直接原生管道转发，几乎不占 CPU。 */
-async function pipeFile(env, e, start, end, writable) {
+/**
+ * 把文件 [start,end] 字节顺序写入 writable（流式，不缓冲）。完整分片直接原生管道转发，几乎不占 CPU。
+ * firstOpen：serveFile 在发出响应头之前已经打开的第一个上游响应（失败可以变成正常的 HTTP 错误，而不是中途断流）。
+ */
+async function pipeFile(env, e, start, end, writable, rq, first) {
+  let sent = 0;
   try {
     const branch = await getBranch(env);
     const k = e.k;
     for (let i = Math.floor(start / k); i <= Math.floor(end / k); i++) {
       const cs = i * k, len = Math.min(k, e.s - cs);
       const from = Math.max(start - cs, 0), to = Math.min(end - cs, len - 1);
+      const pre = first && first.i === i ? first : null;
       if (from === 0 && to === len - 1) {
-        const res = await fetchChunk(env, branch, e.id, i);
-        mstat.upBytes += len;
+        const res = pre ? pre.up.res : await fetchChunk(env, branch, e.id, i, len, rq);
         await res.body.pipeTo(writable, { preventClose: true });
+        mstat.upBytes += len; mstat.upUseful += len; rq.recv += len; rq.useful += len;
       } else {
-        // 部分分片：直接向 GitHub 请求 [from,to]，不再从分片起点读起
-        const { res, skip } = await fetchChunkRange(env, branch, e.id, i, from, to);
-        if (skip === 0) {
-          mstat.upBytes += to - from + 1;
-          await res.body.pipeTo(writable, { preventClose: true });
+        // 部分分片：直接向上游请求 [from,to]，不再从分片起点读起
+        const up = pre ? pre.up : await openUpstream(env, branch, e.id, i, from, to, len, undefined, rq);
+        if (up.skip === 0) {
+          await up.res.body.pipeTo(writable, { preventClose: true });
+          mstat.upBytes += to - from + 1; mstat.upUseful += to - from + 1; rq.recv += to - from + 1; rq.useful += to - from + 1;
         } else {
           const w = writable.getWriter();
-          try { await drain(res, skip, to - from + 1, (v) => w.write(v)); } finally { w.releaseLock(); }
+          try { await drain(up.res, up.skip, to - from + 1, (v) => w.write(v), rq); } finally { w.releaseLock(); }
         }
       }
+      sent += to - from + 1;
+      mstat.downBytes += to - from + 1; rq.down += to - from + 1;
     }
     await writable.close();
+    finishRq(env, rq);
   } catch (err) {
+    mstat.streamFail++; bump('stream-' + (err && err.code ? err.code : 'error'));
     try { await writable.abort(err); } catch (_) {}
+    finishRq(env, rq, { err: (err && (err.code || err.message)) || 'stream-error' });
   }
 }
-async function apiMediaStats() {
+async function apiMediaStats(R) {
   const cache = await l2Open();
   const reqs = mstat.l1Hit + mstat.l1Join + mstat.l1Miss;
+  const n = Math.max(0, Math.min(MEDIA.TRACE_MAX, parseInt(R && R.url && R.url.searchParams.get('trace'), 10) || 30));
   return json({
-    ...mstat, uptimeMs: Date.now() - mstat.since,
+    ...mstat, version: VERSION, uptimeMs: Date.now() - mstat.since,
     l1Bytes, l1Max, l1Blocks: l1.size, flying: flying.size, l2Enabled: !!cache,
     l1HitRate: reqs ? (mstat.l1Hit + mstat.l1Join) / reqs : 0,
+    upstream: { contents: { ...upMode.contents }, raw: { ...upMode.raw }, pref: 'auto' },
+    // 为了与旧字段兼容保留 upBytes；新的四个口径见上方说明
+    bytes: { upstreamReceivedBytes: mstat.upBytes, usefulBytes: mstat.upUseful, discardedBytes: mstat.upDiscarded, downstreamBytes: mstat.downBytes },
+    traces: traces.slice(-n),
   });
 }
 const CRC_T = (() => {
@@ -1154,47 +1451,91 @@ async function apiFinish(R) {
   return json(res);
 }
 /** 输出文件内容（支持 Range / HEAD），所有“读取文件”的入口共用 */
-async function serveFile(R, e, dl) {
+/** 文件读取失败 → 带 requestId 的 JSON 错误（响应头发出之前就能报错，浏览器不会看到被中途掐断的流） */
+function failResp(env, rq, err) {
+  if (err && err.cancelled) { mstat.streamCancel++; }
+  if (!(err instanceof HttpError)) err = herr(502, '读取文件失败：' + String((err && err.message) || err).slice(0, 120), 'internal');
+  mstat.preflightFail++;
+  bump('preflight-' + (err.code || err.status));
+  finishRq(env, rq, { status: err.status, err: err.code || err.message });
+  return json({ error: err.message, code: err.code || '', rid: rq.id }, err.status, { ...(err.headers || {}), 'X-Gp-Req': rq.id, 'Cache-Control': 'no-store' });
+}
+async function serveFile(R, e0, dl) {
   const { request, env, ctx } = R;
-  const size = e.s;
-  let start = 0, end = size - 1, status = 200;
-  const rg = request.headers.get('Range');
-  if (rg && size > 0) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(rg.trim());
-    if (m && (m[1] || m[2])) {
-      if (m[1] === '') start = Math.max(0, size - parseInt(m[2], 10));
-      else {
-        start = parseInt(m[1], 10);
-        if (m[2]) end = Math.min(end, parseInt(m[2], 10));
+  const rq = newRq(request, e0, dl ? 'download' : 'inline');
+  mstat.reqTotal++;
+  try {
+    const e = await entryOf(env, e0, rq);
+    const size = e.s;
+    let start = 0, end = size - 1, status = 200;
+    const rg = request.headers.get('Range');
+    if (rg && size > 0) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(rg.trim());
+      if (m && (m[1] || m[2])) {
+        if (m[1] === '') start = Math.max(0, size - parseInt(m[2], 10));
+        else {
+          start = parseInt(m[1], 10);
+          if (m[2]) end = Math.min(end, parseInt(m[2], 10));
+        }
+        if (start > end || start >= size) {
+          finishRq(env, rq, { status: 416 });
+          return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + size, 'X-Gp-Req': rq.id } });
+        }
+        status = 206;
       }
-      if (start > end || start >= size) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + size } });
-      status = 206;
     }
-  }
-  const len = size ? end - start + 1 : 0;
-  const h = {
-    'Content-Type': mimeOf(e.n, dl),
-    'Content-Length': String(len),
-    'Accept-Ranges': 'bytes',
-    'Content-Disposition': (dl ? 'attachment' : 'inline') + "; filename*=UTF-8''" + rfc5987(e.n),
-    'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'private, max-age=3600',
-  };
-  if (status === 206) h['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
-  if (/\.svg$/i.test(e.n)) h['Content-Security-Policy'] = 'sandbox';
-  if (len === 0 || request.method === 'HEAD') return new Response(null, { status, headers: h });
-  const { readable, writable } = new FixedLengthStream(len);
-  if (status === 206 && len <= MEDIA.MAX_RANGE) {
-    // 小范围：块缓存（命中不访问 GitHub；缺失的块合并成一次上游 Range 请求）
-    const plan = planRange(env, ctx, e, start, end);
-    mstat.reqCached++;
-    h['X-Gp-Cache'] = plan.miss ? (plan.hit || plan.join ? 'partial' : 'miss') : 'hit';
-    ctx.waitUntil(writeRange(plan, writable));
-  } else {
+    const ctype = mimeOf(e.n, dl);
+    // 内联播放的开放式 / 超大 Range（例如 bytes=0-）：只返回一段（合法的 206，浏览器会继续请求后面的部分）。
+    // 这样即使请求绕过了 Service Worker（缩略图 <video>、SW 不可用），也不会触发“整文件长流”，失败的影响范围也只有这一段。
+    if (status === 206 && !dl && /^(video|audio)\//.test(ctype) && end - start + 1 > MEDIA.MAX_RANGE) {
+      end = start + MEDIA.OPEN_RANGE - 1;
+      mstat.reqClamped++;
+      rq.clamped = true;
+    }
+    const len = size ? end - start + 1 : 0;
+    const h = {
+      'Content-Type': ctype,
+      'Content-Length': String(len),
+      'Accept-Ranges': 'bytes',
+      'Content-Disposition': (dl ? 'attachment' : 'inline') + "; filename*=UTF-8''" + rfc5987(e.n),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=3600',
+      ETag: '"' + e.id + '-' + size + '"', // 文件 ID 对应的内容不可变，强校验器让 If-Range 正常工作
+      'X-Gp-Req': rq.id,
+    };
+    if (status === 206) h['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
+    if (/\.svg$/i.test(e.n)) h['Content-Security-Policy'] = 'sandbox';
+    rq.status = status;
+    if (len === 0 || request.method === 'HEAD') {
+      finishRq(env, rq);
+      return new Response(null, { status, headers: h });
+    }
+    if (status === 206 && len <= MEDIA.MAX_RANGE) {
+      // 小范围：块缓存（命中不访问 GitHub；缺失的块合并成一次上游 Range 请求）。全部块就绪后才发响应头。
+      const plan = planRange(env, ctx, e, start, end, rq);
+      mstat.reqCached++;
+      rq.cache = plan.miss ? (plan.hit || plan.join ? 'partial' : 'miss') : 'hit';
+      h['X-Gp-Cache'] = rq.cache;
+      try { await readyAll(plan); } catch (err) { leaseRelease(plan.lease); throw err; }
+      const { readable, writable } = new FixedLengthStream(len);
+      ctx.waitUntil(writeRange(env, plan, writable, rq, len));
+      return new Response(readable, { status, headers: h });
+    }
+    // 整个文件 / 大范围（下载、ZIP 之外的普通下载）：流式转发。第一个上游响应在发出响应头之前打开并校验。
     mstat.reqStream++;
-    ctx.waitUntil(pipeFile(env, e, start, end, writable));
+    rq.cache = 'stream';
+    const branch = await getBranch(env);
+    const k = e.k, i0 = Math.floor(start / k), cs = i0 * k, clen = Math.min(k, size - cs);
+    const from = Math.max(start - cs, 0), to = Math.min(end - cs, clen - 1);
+    const first = { i: i0, up: from === 0 && to === clen - 1
+      ? { res: await fetchChunk(env, branch, e.id, i0, clen, rq), skip: 0 }
+      : await openUpstream(env, branch, e.id, i0, from, to, clen, undefined, rq) };
+    const { readable, writable } = new FixedLengthStream(len);
+    ctx.waitUntil(pipeFile(env, e, start, end, writable, rq, first));
+    return new Response(readable, { status, headers: h });
+  } catch (err) {
+    return failResp(env, rq, err);
   }
-  return new Response(readable, { status, headers: h });
 }
 async function apiFile(R) {
   const id = R.url.searchParams.get('id');
@@ -1636,30 +1977,37 @@ export default {
   },
 };
 
-const SW_JS = String.raw`/* Gitpan 媒体加速（Service Worker） v2
+const SW_JS = String.raw`/* Gitpan 媒体加速（Service Worker） v3
  * 拦截 <video> / <audio> 发起的 Range 请求，拆成与 GitHub 20MB 分片对齐的小分段（1 / 2 / 4MB，由页面按设备决定），
- * 多线程并发下载并缓存在内存里，按顺序流式返回给播放器。
+ * 并发下载并缓存在内存里。
  *
- * 与 v1 的区别：
- *  - 分段大小、并发数、缓存上限由页面传入（mt / sg / cm 参数），并按网络状况自动降并发；
- *  - 所有分段请求经过一个“优先级队列”：播放器正在等的分段最高，随后是向前预读，再后是顺序预取；
- *  - 拖动进度条（请求位置不连续）→ 立刻放弃旧位置上“没有人在等”的预读：排队中的直接移除，下载中的 abort；
- *  - 同一分段的并发请求合并（Promise 复用 + 引用计数），没有任何请求需要的分段会被取消；
- *  - 缓存按“播放位置”淘汰：已关闭文件优先，其次是当前位置前方很远 / 后方的分段；正在使用的、MP4 头尾元数据分段不淘汰；
- *  - 字节数只在分段完成时记一次、淘汰时扣一次，不会重复计数。
- * 缓存只在 SW 内存里，浏览器随时可能结束 SW，因此不能假设一定命中。 */
+ * v3 相比 v2 的关键变化（0.1.3b）：
+ *  - 响应只包含“已经在内存里的数据”：先等第一个分段就绪，再返回一个有界的 206（Content-Range 如实描述返回的部分，
+ *    浏览器会自动继续请求后面的部分）。因此响应头发出之后不会再因为后面的分段失败而被掐断；
+ *  - 失败后的兜底不再是原样转发（bytes=0- 会变成整文件长流），而是有界的直连 Range，并计入统计和原因；
+ *  - 每次请求有 requestId（SW 生成，随分段请求以 X-Gp-Req 发给 Worker），SW 保留最近的追踪记录，可与 Worker 日志按 id 关联；
+ *  - 播放会话 sid、拖动代数 gen：旧会话的 release / seek 提示、旧请求的完成都不会改变新会话的位置与预读；
+ *  - 优先级：当前位置需要 > 拖动目标 > 即将播放 > 普通预读 > 远距离；低优先级任务最多占用 并发-1 个槽位，永远给紧急请求留一个；
+ *  - 分段下载有首字节超时和空闲超时，不再“整段 30 秒 × 3 次”地空等；每个响应都校验 206 / Content-Range / 长度；
+ *  - 预读窗口按“码率 / 下载速度”自适应；统计新增：兜底直连、绕过原因、预读命中、被抢占、当前活动任务、SW 运行时长。
+ * 缓存只在 SW 内存里，浏览器随时可能结束 SW（计数也随之清零，snapshot 里的 up 是本实例已运行毫秒数）。 */
 'use strict';
+var SWV = 3;
 var MB = 1048576;
+var TTFB_MS = 10000, IDLE_MS = 8000, READY_MS = 20000, DIRECT_MS = 20000, CAP_DIRECT = 4 * MB;
+var P_NEED = 0, P_SEEK = 10, P_AHEAD = 100, P_BULK = 1000, P_FAR = 2000;
 var capBytes = 48 * MB; // 缓存上限（页面可通过消息调低，例如内存紧张时）
 var curConc = 4;
 var files = new Map(); // 文件键 -> 文件状态
 var ents = new Map(); // 文件键|分段大小|序号 -> 分段条目
 var queue = []; // 等待下载的条目
-var running = 0;
+var running = 0, lowRunning = 0;
 var bytes = 0; // 已缓存的字节数（仅 state = done 的条目）
 var pendingKf = new Map();
-var st = { req: 0, seg: 0, segBytes: 0, hit: 0, miss: 0, aborted: 0, evict: 0, seeks: 0, hint: 0, workerHit: 0, workerMiss: 0, retry: 0, errors: 0, prefetch: 0, ttfbMs: 0, ttfbN: 0, started: Date.now() };
+var st = { req: 0, seg: 0, segBytes: 0, hit: 0, miss: 0, aborted: 0, evict: 0, seeks: 0, hint: 0, hintStale: 0, workerHit: 0, workerMiss: 0, retry: 0, errors: 0, netErrors: 0, prefetch: 0, pfHit: 0, preempted: 0, ttfbMs: 0, ttfbN: 0, fallback: 0, bypass: 0, cancelReq: 0, partial: 0, started: Date.now() };
+var fbReasons = {}, bypReasons = {};
 var net = { kbps: 0, fails: 0, ok: 0 }; // kbps：单个分段下载速度的滑动平均（KB/s）
+var traces = [], ridN = 0;
 function noop() {}
 function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
 function sleep(ms, sig) {
@@ -1669,6 +2017,11 @@ function sleep(ms, sig) {
   });
 }
 function abortErr() { var e = new Error('aborted'); e.name = 'AbortError'; return e; }
+function jitter(ms) { return Math.round(ms * (0.5 + Math.random() * 0.5)); }
+function count(map, k) { map[k] = (map[k] || 0) + 1; }
+function newRid(tag) { ridN++; return 'sw' + (Date.now() % 1679616).toString(36) + ridN.toString(36) + (tag || ''); }
+function tracePush(t) { traces.push(t); if (traces.length > 120) traces.shift(); }
+function shortKey(k) { var m = /id=([0-9a-f]{6})/.exec(k); return m ? m[1] : k.slice(-12); }
 
 self.addEventListener('install', function () { self.skipWaiting(); });
 self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
@@ -1681,13 +2034,18 @@ self.addEventListener('fetch', function (e) {
   var u = new URL(req.url);
   if (u.origin !== self.location.origin) return;
   if (u.pathname !== '/api/file' && u.pathname !== '/api/s/file') return;
-  if (u.searchParams.has('dl') || !u.searchParams.has('mt')) return;
+  if (u.searchParams.has('dl')) { st.bypass++; count(bypReasons, 'download'); return; }
+  if (!u.searchParams.has('mt')) { st.bypass++; count(bypReasons, 'no-mt'); return; }
   var rg = req.headers.get('Range');
-  if (!rg) return;
+  if (!rg) { st.bypass++; count(bypReasons, 'no-range'); return; }
   var m = /^bytes=(\d*)-(\d*)$/.exec(rg.trim());
-  if (!m || (m[1] === '' && m[2] === '')) return;
+  if (!m || (m[1] === '' && m[2] === '')) { st.bypass++; count(bypReasons, 'bad-range'); return; }
   var aux = d !== 'video' && d !== 'audio'; // 页面的辅助读取（如 MP4 分析）：可以用缓存，但不代表播放位置
-  e.respondWith(handle(u, m, rg, aux).catch(function () { return fetch(req); }));
+  var rid = req.headers.get('X-Gp-Req') || newRid(aux ? 'x' : '');
+  e.respondWith(handle(u, m, rg, aux, rid, req.signal).catch(function (err) {
+    if (err && err.name === 'AbortError') return new Response(null, { status: 499 });
+    return direct(u, m, rid, (err && err.message) || 'error');
+  }));
 });
 self.addEventListener('message', function (ev) {
   var d = ev.data || {}, f;
@@ -1695,24 +2053,32 @@ self.addEventListener('message', function (ev) {
     if (d.cap) { capBytes = clamp(d.cap, 4 * MB, 96 * MB); evict(); }
   } else if (d.t === 'release') { // 预览关闭：放弃预读、解除保护，并把缓存压到较低水位
     f = files.get(d.k);
-    if (f) { f.active = false; cancelAll(f); unpin(f); evict(Math.floor(capBytes / 4)); }
+    if (f && (!d.sid || !f.sid || d.sid === f.sid)) { f.active = false; cancelAll(f); unpin(f); evict(Math.floor(capBytes / 4)); } // 旧会话迟到的 release 不能影响重新打开的新会话
   } else if (d.t === 'seek') { // 页面在 seeking 事件里给的提示，比播放器自己的 Range 请求更早
     f = files.get(d.k);
-    if (f) seekHint(f, d.time);
-  } else if (d.t === 'kf') { // MP4 关键帧索引：[[秒, 字节偏移], ...]，由页面解析 moov 得到
+    if (f && (!d.sid || !f.sid || d.sid === f.sid)) {
+      if (d.gen != null) { if (d.gen < f.hintGen) { st.hintStale++; return; } f.hintGen = d.gen; }
+      seekHint(f, d.time);
+    }
+  } else if (d.t === 'kf') { // MP4 关键帧索引：[[秒, 字节偏移], ...] 以及时长（用于估算码率）
     f = files.get(d.k);
-    if (f) f.kf = d.idx; else pendingKf.set(d.k, d.idx);
-    if (pendingKf.size > 8) pendingKf.delete(pendingKf.keys().next().value);
+    if (f) { f.kf = d.idx; if (d.dur > 0 && f.total) f.rate = f.total / d.dur; else if (d.dur > 0) f.dur = d.dur; }
+    else { pendingKf.set(d.k, { idx: d.idx, dur: d.dur }); if (pendingKf.size > 8) pendingKf.delete(pendingKf.keys().next().value); }
   } else if (d.t === 'stats' && ev.source) {
     ev.source.postMessage({ t: 'stats', v: snapshot() });
   }
 });
 
 function snapshot() {
+  var act = [];
+  ents.forEach(function (e) { if (e.state === 'run' || e.state === 'q') act.push({ f: shortKey(e.f.key), i: e.idx, s: e.state, p: e.prio, r: e.refs }); });
   return {
-    st: st, bytes: bytes, cap: capBytes, ents: ents.size, running: running, queued: queue.length, files: files.size,
+    v: SWV, up: Date.now() - st.started,
+    st: st, bytes: bytes, cap: capBytes, ents: ents.size, running: running, lowRunning: lowRunning, queued: queue.length, files: files.size,
     kbps: Math.round(net.kbps), conc: effConc(), hitRate: st.hit + st.miss ? st.hit / (st.hit + st.miss) : 0,
     ttfbMs: st.ttfbN ? Math.round(st.ttfbMs / st.ttfbN) : 0,
+    fb: fbReasons, byp: bypReasons, active: act.slice(0, 12), traces: traces.slice(-40),
+    fl: Array.from(files.values()).slice(0, 6).map(function (f) { return { k: shortKey(f.key), focus: f.focus, lastSeg: f.lastSeg, gen: f.gen, sid: f.sid, total: f.total, served: f.served, active: f.active }; }),
   };
 }
 /** 有效并发：页面给的并发数，在网速很慢或连续出错时下调（更多并发在慢网络下只会让“当前最需要的分段”更慢） */
@@ -1740,8 +2106,9 @@ function getFile(key, url, cfg) {
         if (!used) { files.delete(k.value); break; }
       }
     }
-    f = { key: key, url: url, seg: cfg.seg, total: 0, type: 'application/octet-stream', focus: 0, epoch: 0, active: true,
-      lastSeg: -1, tail: false, kf: pendingKf.get(key) || null };
+    var pk = pendingKf.get(key);
+    f = { key: key, url: url, seg: cfg.seg, total: 0, type: 'application/octet-stream', focus: 0, epoch: 0, gen: 0, hintGen: 0, sid: '', active: true,
+      lastSeg: -1, tail: false, kf: pk ? pk.idx : null, rate: 0, dur: pk ? pk.dur : 0, served: 0 };
     pendingKf.delete(key);
     files.set(key, f);
   }
@@ -1751,6 +2118,7 @@ function getFile(key, url, cfg) {
 
 /* ---------- 分段条目 ---------- */
 function ekey(f, idx) { return f.key + '|' + f.seg + '|' + idx; }
+function isLow(prio) { return prio >= P_AHEAD; }
 /** 取得 / 创建分段。hold = 调用者将等待它（引用计数 +1）；pf = 预取（没有人在等，但属于当前位置） */
 function want(f, idx, prio, hold, pf) {
   var k = ekey(f, idx), e = ents.get(k);
@@ -1760,34 +2128,48 @@ function want(f, idx, prio, hold, pf) {
     if (e.state === 'q' && prio < e.prio) e.prio = prio;
     e.t = Date.now();
     ents.delete(k); ents.set(k, e); // 刷新 LRU 顺序
-    if (e.state === 'done') st.hit++;
+    if (e.state === 'done') { st.hit++; if (hold && e.wasPf) { st.pfHit++; e.wasPf = false; } }
+    if (hold && !isLow(prio) && e.state === 'q') pump();
     return e;
   }
-  e = { k: k, f: f, idx: idx, seg: f.seg, state: 'q', refs: hold ? 1 : 0, pf: !!pf, epoch: f.epoch, prio: prio, buf: null, size: 0,
-    pin: false, cancelled: false, ac: new AbortController(), t: Date.now(), p: null, resolve: null, reject: null };
+  e = { k: k, f: f, idx: idx, seg: f.seg, state: 'q', refs: hold ? 1 : 0, pf: !!pf, wasPf: !!pf && !hold, epoch: f.epoch, prio: prio, buf: null, size: 0,
+    pin: false, cancelled: false, low: false, ac: new AbortController(), t: Date.now(), p: null, resolve: null, reject: null };
   e.p = new Promise(function (res, rej) { e.resolve = res; e.reject = rej; });
   e.p.catch(noop);
   ents.set(k, e);
   queue.push(e);
   st.miss++;
   if (pf && !hold) st.prefetch++;
+  if (!isLow(prio) && running >= effConc()) preemptLow(); // 紧急请求不能被预读占满的槽位挡住
   pump();
   return e;
 }
+/** 所有槽位都被没人等待的低优先级预读占着时，中止其中一个，把槽位让给紧急请求 */
+function preemptLow() {
+  var victim = null;
+  ents.forEach(function (e) { if (e.state === 'run' && e.low && e.refs <= 0 && (!victim || e.prio > victim.prio)) victim = e; });
+  if (victim) { st.preempted++; victim.pf = false; maybeCancel(victim); }
+}
 function pump() {
   while (running < effConc() && queue.length) {
-    var best = 0, i;
-    for (i = 1; i < queue.length; i++) if (queue[i].prio < queue[best].prio) best = i;
-    var e = queue.splice(best, 1)[0];
-    if (e.cancelled) continue;
+    var best = -1, i;
+    for (i = 0; i < queue.length; i++) if (!queue[i].cancelled && (best < 0 || queue[i].prio < queue[best].prio)) best = i;
+    if (best < 0) { queue.length = 0; break; }
+    var e = queue[best];
+    // 低优先级任务最多占用 并发-1 个槽位：永远给“当前位置 / 拖动目标”留一个，不会被预读堵住
+    if (isLow(e.prio) && effConc() > 1 && lowRunning >= effConc() - 1) break;
+    queue.splice(best, 1);
     e.state = 'run';
+    e.low = isLow(e.prio);
+    if (e.low) lowRunning++;
     running++;
     startRun(e);
   }
 }
+function finishSlot(e) { running--; if (e.low) lowRunning--; }
 function startRun(e) {
   fetchSeg(e).then(function (buf) {
-    running--;
+    finishSlot(e);
     if (e.cancelled && ents.get(e.k) !== e) { e.state = 'err'; e.reject(abortErr()); pump(); return; } // 已被放弃：丢弃结果，不记账
     e.buf = buf; e.size = buf.length; e.state = 'done'; e.t = Date.now();
     bytes += e.size; // 只在这里加一次；淘汰时只扣一次
@@ -1795,7 +2177,7 @@ function startRun(e) {
     evict();
     pump();
   }, function (err) {
-    running--;
+    finishSlot(e);
     e.state = 'err';
     if (ents.get(e.k) === e) ents.delete(e.k);
     if (!e.cancelled) { st.errors++; net.fails++; net.ok = 0; }
@@ -1834,6 +2216,15 @@ function cancelAll(f) {
   Array.from(ents.values()).forEach(function (e) { if (e.f === f && e.state !== 'done' && e.refs <= 0) { e.pf = false; maybeCancel(e); } });
 }
 function unpin(f) { ents.forEach(function (e) { if (e.f === f) e.pin = false; }); }
+/** 文件大小与之前记录的不一致（文件被替换 / 缓存键冲突）：丢弃这个文件所有已缓存的分段，重新开始 */
+function invalidateFile(f) {
+  Array.from(ents.values()).forEach(function (e) {
+    if (e.f !== f) return;
+    if (e.state === 'done') { bytes -= e.size; e.buf = null; e.state = 'gone'; ents.delete(e.k); }
+    else if (e.state !== 'err') { e.refs = 0; e.pf = false; e.epoch = -1; maybeCancel(e); }
+  });
+  f.total = 0; f.rate = 0; f.lastSeg = -1;
+}
 
 /* ---------- 缓存淘汰 ---------- */
 function evict(limit) {
@@ -1859,60 +2250,130 @@ function evict(limit) {
   }
 }
 
-/* ---------- 下载一个分段（超时 + 重试 + 可中止） ---------- */
+/* ---------- 下载一个分段（首字节超时 + 空闲超时 + 有限重试 + 校验 + 可中止） ---------- */
+async function readBody(r, sig, idleMs, expect) {
+  var rd = r.body.getReader(), parts = [], got = 0, idle = false, tm;
+  function arm() { clearTimeout(tm); tm = setTimeout(function () { idle = true; try { rd.cancel(); } catch (e) {} }, idleMs); }
+  arm();
+  try {
+    for (;;) {
+      var x = await rd.read();
+      if (x.done) break;
+      parts.push(x.value); got += x.value.length;
+      if (got > expect) throw new Error('分段数据超出预期长度');
+      arm();
+    }
+  } finally { clearTimeout(tm); }
+  if (idle) { var te = new Error('下载停滞'); te.stall = true; throw te; }
+  var out = new Uint8Array(got), p = 0;
+  for (var i = 0; i < parts.length; i++) { out.set(parts[i], p); p += parts[i].length; }
+  return out;
+}
 async function fetchSeg(e) {
   var f = e.f, a = e.idx * e.seg, b = a + e.seg - 1, lastErr;
   for (var t = 0; t < 3; t++) {
     if (e.cancelled) throw abortErr();
+    var rid = newRid('s' + e.idx + (t ? 'r' + t : ''));
+    var tr = { rid: rid, f: shortKey(f.key), rg: 'bytes=' + a + '-' + b, t0: Date.now(), st: 0, n: 0, ms: 0, cache: '', err: '', p: e.prio };
     var timedOut = false, ac = e.ac;
-    var tm = setTimeout(function () { timedOut = true; ac.abort(); }, 30000); // 卡住保护：30 秒没完成就重试
+    var tm = setTimeout(function () { timedOut = true; ac.abort(); }, TTFB_MS); // 首字节超时（Worker 先读完整个分段才发响应头）
     try {
       var t0 = performance.now();
-      var r = await fetch(f.url, { headers: { Range: 'bytes=' + a + '-' + b }, credentials: 'same-origin', signal: ac.signal });
-      if (r.status !== 206) { var er = new Error('HTTP ' + r.status); er.status = r.status; throw er; }
-      var cr = /\/(\d+)\s*$/.exec(r.headers.get('Content-Range') || '');
-      var total = cr ? parseInt(cr[1], 10) : 0;
-      if (total) { f.total = total; f.type = r.headers.get('Content-Type') || f.type; }
+      var r = await fetch(f.url, { headers: { Range: 'bytes=' + a + '-' + b, 'X-Gp-Req': rid }, credentials: 'same-origin', signal: ac.signal });
+      clearTimeout(tm);
+      tr.st = r.status;
+      if (r.status !== 206) {
+        var er = new Error('HTTP ' + r.status); er.status = r.status;
+        try { await r.body.cancel(); } catch (x) {}
+        throw er;
+      }
+      var cr = /^bytes (\d+)-(\d+)\/(\d+)\s*$/.exec(r.headers.get('Content-Range') || '');
+      if (!cr || parseInt(cr[1], 10) !== a) throw new Error('Content-Range 与请求不一致');
+      var total = parseInt(cr[3], 10);
+      if (f.total && f.total !== total) { invalidateFile(f); throw new Error('文件大小变化'); }
+      var wantLen = Math.min(e.seg, total - a);
+      if (parseInt(cr[2], 10) !== a + wantLen - 1) throw new Error('Content-Range 长度与分段不符');
       var ttfb = performance.now() - t0;
-      var buf = new Uint8Array(await r.arrayBuffer());
-      if (total && buf.length !== Math.min(e.seg, total - a)) throw new Error('分段长度不符');
+      var buf = await readBody(r, ac.signal, IDLE_MS, wantLen);
+      if (buf.length !== wantLen) throw new Error('分段长度不符（' + buf.length + '/' + wantLen + '）');
+      f.total = total; f.type = r.headers.get('Content-Type') || f.type;
+      if (f.dur && !f.rate) f.rate = total / f.dur;
       var ms = Math.max(1, performance.now() - t0);
       var kbps = buf.length / 1024 / (ms / 1000);
       net.kbps = net.kbps ? net.kbps * 0.7 + kbps * 0.3 : kbps;
       if (++net.ok >= 5) { net.fails = 0; }
       st.seg++; st.segBytes += buf.length; st.ttfbMs += ttfb; st.ttfbN++;
-      var xc = r.headers.get('X-Gp-Cache');
+      var xc = r.headers.get('X-Gp-Cache'); tr.cache = xc || '';
       if (xc === 'hit') st.workerHit++; else if (xc) st.workerMiss++;
+      tr.n = buf.length; tr.ms = Math.round(ms); tracePush(tr);
       return buf;
     } catch (err) {
+      clearTimeout(tm);
       lastErr = err;
+      tr.err = timedOut ? 'ttfb-timeout' : String((err && err.message) || err).slice(0, 80); tr.ms = Math.round(Date.now() - tr.t0); tracePush(tr);
       if (e.cancelled) throw abortErr();
-      if (timedOut) { e.ac = new AbortController(); }
-      else if (err.status && err.status < 500 && err.status !== 429 && err.status !== 404) break;
-      st.retry++;
-      await sleep(400 * (t + 1), e.ac.signal);
+      if (timedOut) e.ac = new AbortController();
+      else if (err.status && err.status < 500 && err.status !== 429 && err.status !== 404) break; // 不可重试
+      else if (!err.status && !(err instanceof TypeError) && !err.stall) { /* 校验类错误（长度 / Content-Range）：值得重试一次 */ }
+      if (err instanceof TypeError) st.netErrors++; // 网络层错误（包括 net::ERR_HTTP2_PROTOCOL_ERROR）
+      if (t < 2) { st.retry++; await sleep(jitter(300 * Math.pow(2, t)), e.ac.signal); }
     } finally { clearTimeout(tm); }
   }
   throw lastErr;
 }
 
-/* ---------- 处理一个 Range 请求 ---------- */
-async function handle(u, m, rg, aux) {
-  var cfg = cfgFrom(u);
+/* ---------- 兜底：有界直连（绝不原样转发 bytes=0- 这样的开放式请求） ---------- */
+function directRange(m) {
+  if (m[1] === '') return 'bytes=-' + Math.min(parseInt(m[2], 10), CAP_DIRECT);
+  var s = parseInt(m[1], 10), e = m[2] ? Math.min(parseInt(m[2], 10), s + CAP_DIRECT - 1) : s + CAP_DIRECT - 1;
+  return 'bytes=' + s + '-' + e;
+}
+function direct(u, m, rid, reason) {
+  st.fallback++; count(fbReasons, String(reason).slice(0, 40));
   var clean = new URL(u.href);
-  clean.searchParams.delete('mt'); clean.searchParams.delete('sg'); clean.searchParams.delete('cm');
+  ['mt', 'sg', 'cm', 'sid'].forEach(function (k) { clean.searchParams.delete(k); });
+  var ac = new AbortController(), tm = setTimeout(function () { ac.abort(); }, DIRECT_MS);
+  var tr = { rid: rid + 'd', f: '', rg: directRange(m), t0: Date.now(), st: 0, n: 0, ms: 0, cache: 'direct', err: String(reason).slice(0, 60), p: -1 };
+  return fetch(clean.pathname + clean.search, { headers: { Range: directRange(m), 'X-Gp-Req': rid + 'd' }, credentials: 'same-origin', signal: ac.signal })
+    .then(function (r) { tr.st = r.status; tr.ms = Date.now() - tr.t0; tracePush(tr); clearTimeout(tm); return r; })
+    .catch(function (err) { tr.err += ' / ' + String((err && err.message) || err).slice(0, 40); tracePush(tr); clearTimeout(tm); throw err; });
+}
+
+/* ---------- 预读窗口：按码率 / 下载速度自适应 ---------- */
+function aheadSegs(f) {
+  var conc = Math.max(1, effConc());
+  if (f.served < 2) return Math.min(conc, 2); // 起播阶段：首帧优先，只多取一个分段，别让预读和首帧抢带宽
+  if (!f.rate) return conc;
+  var needSegs = Math.ceil((f.rate * 15) / f.seg); // 目标：领先播放位置约 15 秒
+  var bps = net.kbps * 1024;
+  if (bps && bps < f.rate * 1.3) return conc; // 下载速度勉强跟得上码率：尽量多取
+  return clamp(needSegs, 1, conc);
+}
+
+/* ---------- 处理一个 Range 请求 ---------- */
+function withTimeout(p, ms) {
+  var tm;
+  return Promise.race([p, new Promise(function (_, rej) { tm = setTimeout(function () { var e = new Error('等待分段超时'); rej(e); }, ms); })]).then(function (v) { clearTimeout(tm); return v; }, function (e) { clearTimeout(tm); throw e; });
+}
+async function handle(u, m, rg, aux, rid, signal) {
+  var cfg = cfgFrom(u);
+  var clean = new URL(u.href), sid = u.searchParams.get('sid') || '';
+  ['mt', 'sg', 'cm', 'sid'].forEach(function (k) { clean.searchParams.delete(k); });
   var url = clean.pathname + clean.search, key = url;
   var f = getFile(key, url, cfg);
   curConc = cfg.conc;
   capBytes = cfg.cap;
+  if (sid && f.sid !== sid) { // 新的播放会话（例如重新打开同一个视频）：旧会话的位置 / 预读 / 提示全部作废
+    f.sid = sid; f.hintGen = 0; f.lastSeg = -1; f.served = 0; f.epoch++; f.gen++; cancelStale(f);
+  }
   st.req++;
   var SEG = f.seg;
   if (!f.total) {
     // 第一次访问该文件：先下载起始位置所在的分段，顺便从 Content-Range 得到文件总大小
     var idx0 = m[1] === '' ? 0 : Math.floor(parseInt(m[1], 10) / SEG);
-    var e0 = want(f, idx0, 0, true, false);
-    try { await e0.p; } finally { release(e0); }
-    if (!f.total) return fetch(url, { headers: { Range: rg }, credentials: 'same-origin' });
+    var e0 = want(f, idx0, P_NEED, true, false);
+    try { await withTimeout(e0.p, READY_MS); } finally { release(e0); }
+    if (!f.total) throw new Error('无法确定文件大小');
   }
   var total = f.total, start, end;
   if (m[1] === '') {
@@ -1922,10 +2383,12 @@ async function handle(u, m, rg, aux) {
     start = parseInt(m[1], 10);
     end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
   }
-  if (start >= total || start > end) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + total } });
+  if (start >= total || start > end) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + total, 'X-Gp-Req': rid } });
   var first = Math.floor(start / SEG), last = Math.floor(end / SEG), tailIdx = Math.floor((total - 1) / SEG);
 
-  // 位置判断：与上一次请求连续 → 顺序播放；否则视为拖动，放弃旧位置的预读
+  // 位置判断：与上一次请求连续 → 顺序播放；否则视为拖动，放弃旧位置的预读。
+  // myGen：本请求所属的“位置代数”。更晚的位置请求会让它过期，过期请求不能再改写播放位置 / 焦点 / 预读。
+  var myGen = f.gen;
   if (aux) {
     // 辅助读取不改变播放位置：不触发拖动判断、不取消预读、不影响淘汰评分
   } else if (first === tailIdx && tailIdx > 1 && f.lastSeg !== tailIdx && f.lastSeg !== tailIdx - 1 && !m[2]) {
@@ -1934,17 +2397,69 @@ async function handle(u, m, rg, aux) {
     pinSeg(f, tailIdx); pinSeg(f, 0);
   } else {
     if (f.lastSeg >= 0 && first !== f.lastSeg && first !== f.lastSeg + 1) { f.epoch++; st.seeks++; cancelStale(f); }
-    f.focus = first;
+    f.focus = first; f.gen++; myGen = f.gen;
+  }
+  var hdr = function (s, e2) {
+    return {
+      'Content-Type': f.type,
+      'Content-Length': String(e2 - s + 1),
+      'Content-Range': 'bytes ' + s + '-' + e2 + '/' + total,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, max-age=0',
+      'X-Gp-Req': rid,
+      'X-Gp-Sw': String(SWV),
+    };
+  };
+
+  if (!aux) {
+    /* 媒体元素的请求：只返回“已经在内存里”的数据（一个有界的 206）。
+     * 先等第一个分段就绪（失败 → 抛出 → 有界直连兜底，此时响应头还没发出）；后面已经缓存好的分段顺带一起返回，
+     * 没缓存的不等，由浏览器按 Content-Range 继续请求。这样响应头发出后不会再因为后续分段失败而被掐断。 */
+    var held0 = want(f, first, P_NEED, true, false), aborted = false;
+    var onAbort = function () { if (aborted) return; aborted = true; st.cancelReq++; release(held0); };
+    if (signal) { if (signal.aborted) { onAbort(); throw abortErr(); } signal.addEventListener('abort', onAbort, { once: true }); }
+    var buf0;
+    try { buf0 = await withTimeout(held0.p, READY_MS); }
+    catch (err) { if (!aborted) { aborted = true; release(held0); } throw err; }
+    if (signal) signal.removeEventListener('abort', onAbort);
+    if (aborted) throw abortErr();
+    release(held0);
+    var segsOut = [first];
+    var maxSegs = 3;
+    while (segsOut.length < maxSegs && segsOut[segsOut.length - 1] < last) {
+      var nx = ents.get(ekey(f, segsOut[segsOut.length - 1] + 1));
+      if (nx && nx.state === 'done') segsOut.push(nx.idx); else break;
+    }
+    var lastOut = segsOut[segsOut.length - 1];
+    var rEnd = Math.min(end, (lastOut + 1) * SEG - 1);
+    if (rEnd < end) st.partial++;
+    var views = segsOut.map(function (idx) {
+      var e3 = idx === first ? held0 : ents.get(ekey(f, idx)), b = idx === first ? buf0 : e3.buf;
+      var s0 = idx * SEG, from = Math.max(start - s0, 0), to = Math.min(rEnd - s0 + 1, b.length);
+      return from === 0 && to === b.length ? b : b.subarray(from, to);
+    });
+    if (myGen === f.gen) { f.lastSeg = lastOut; f.focus = Math.max(f.focus, lastOut); f.served++; }
+    // 预读：紧随其后的分段（按码率 / 速度自适应）；只有“当前代”的请求才有资格预读
+    if (myGen === f.gen) {
+      var ah = aheadSegs(f);
+      for (var q = 1; q <= ah && lastOut + q <= tailIdx; q++) {
+        if (bytes + SEG * q > capBytes * 0.85) break;
+        want(f, lastOut + q, q === 1 ? P_AHEAD : P_BULK + q, false, true);
+      }
+    }
+    var body = new ReadableStream({ start: function (c) { views.forEach(function (v) { c.enqueue(v); }); c.close(); } });
+    return new Response(body, { status: 206, headers: hdr(start, rEnd) });
   }
 
+  /* 页面的辅助读取（MP4 分析等）：精确返回请求的整个范围，流式输出 */
   var nextFetch = first, nextEmit = first, held = {}, closed = false;
-  function window_() { return Math.max(1, effConc()); } // 向前预读的窗口（以播放器已读到的位置为起点）
+  function window_() { return Math.max(1, effConc()); }
   function top() {
     while (nextFetch <= last && nextFetch - nextEmit < window_()) {
-      held[nextFetch] = want(f, nextFetch, nextFetch - nextEmit, true, false);
+      held[nextFetch] = want(f, nextFetch, P_NEED + (nextFetch - nextEmit), true, false);
       nextFetch++;
     }
-    for (var k in held) if (held[k].state === 'q') held[k].prio = Math.min(held[k].prio, Number(k) - nextEmit);
+    for (var k in held) if (held[k].state === 'q') held[k].prio = Math.min(held[k].prio, P_NEED + Number(k) - nextEmit);
   }
   function cleanup() {
     closed = true;
@@ -1952,7 +2467,6 @@ async function handle(u, m, rg, aux) {
     held = {};
     nextFetch = last + 1;
   }
-  var reqLen = end - start + 1;
   var stream = new ReadableStream({
     start: function () { top(); },
     pull: async function (c) {
@@ -1964,41 +2478,19 @@ async function handle(u, m, rg, aux) {
       if (closed) return;
       delete held[i];
       nextEmit++;
-      if (!aux) { f.lastSeg = i; f.focus = Math.max(f.focus, i); }
       var s = i * SEG, from = Math.max(start - s, 0), to = Math.min(end - s + 1, buf.length);
       c.enqueue(from === 0 && to === buf.length ? buf : buf.subarray(from, to)); // 视图，不复制
       release(e);
       top();
-      if (nextEmit > last) {
-        c.close();
-        closed = true;
-        if (!aux && end < total - 1 && reqLen >= SEG / 2) prefetchAfter(f, last + 1);
-      }
+      if (nextEmit > last) { c.close(); closed = true; }
     },
     cancel: function () { cleanup(); },
   });
-  return new Response(stream, {
-    status: 206,
-    headers: {
-      'Content-Type': f.type,
-      'Content-Length': String(end - start + 1),
-      'Content-Range': 'bytes ' + start + '-' + end + '/' + total,
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'private, max-age=0',
-    },
-  });
+  return new Response(stream, { status: 206, headers: hdr(start, end) });
 }
 function pinSeg(f, idx) {
   var e = ents.get(ekey(f, idx));
-  if (e) e.pin = true; else want(f, idx, 500, false, true).pin = true;
-}
-/** 顺序读取（例如 Safari 的有界 Range）：在请求之间低优先级预取后面几个分段，但不超过缓存预算的 75% */
-function prefetchAfter(f, from) {
-  var n = Math.min(effConc(), 3), lastIdx = Math.floor((f.total - 1) / f.seg);
-  for (var i = 0; i < n && from + i <= lastIdx; i++) {
-    if (bytes + f.seg * (i + 1) > capBytes * 0.75) break;
-    want(f, from + i, 1000 + i, false, true);
-  }
+  if (e) e.pin = true; else want(f, idx, P_FAR, false, true).pin = true;
 }
 /** 页面报告了拖动：先放弃旧位置的预读；有关键帧索引就直接预取目标关键帧所在分段（不做线性估算） */
 function seekHint(f, time) {
@@ -2011,8 +2503,8 @@ function seekHint(f, time) {
   while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (kf[mid][0] <= time) lo = mid; else hi = mid - 1; }
   var idx = Math.min(Math.floor(kf[lo][1] / f.seg), Math.floor((f.total - 1) / f.seg));
   f.focus = idx;
-  want(f, idx, 5, false, true);
-  want(f, idx + 1, 6, false, true);
+  want(f, idx, P_SEEK, false, true);
+  want(f, idx + 1, P_SEEK + 1, false, true);
 }
 `;
 
@@ -2230,6 +2722,13 @@ button{cursor:pointer;border:0;background:none}
 .pvi{position:absolute;top:10px;left:50%;transform:translateX(-50%);max-width:92%;background:rgba(0,0,0,.62);color:#fff;font-size:12px;padding:4px 12px;border-radius:14px;z-index:2;display:flex;flex-direction:column;align-items:center;text-align:center;pointer-events:none}.pvi small{opacity:.85;font-size:11px;white-space:normal}
 .pvf{position:absolute;top:48px;right:10px;display:flex;flex-direction:column;gap:6px;z-index:2;align-items:flex-end}.pvf .btn{padding:4px 10px;font-size:12px;background:rgba(0,0,0,.55);color:#fff;border:0}.pvf img{width:96px;height:54px;object-fit:cover;border-radius:6px;cursor:pointer;border:1px solid rgba(255,255,255,.7)}
 .pvs{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+/* 播放器状态覆盖层：加载 / 缓冲 / 跳转 / 点击播放 / 错误 / 不支持（不遮挡底部控制条，播放中隐藏） */
+.pvo{position:absolute;left:0;right:0;top:0;bottom:56px;display:none;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:16px;pointer-events:none;z-index:3}
+.pvo.on{display:flex}.pvo.blk{background:rgba(14,17,23,.74)}
+.pvo .pvom{max-width:min(560px,92%);background:rgba(0,0,0,.62);color:#fff;font-size:13px;line-height:1.65;padding:8px 14px;border-radius:12px;white-space:pre-wrap}.pvo .pvom:empty{display:none}
+.pvo .spin{border-color:rgba(255,255,255,.3);border-top-color:#fff}
+.pvo .pvoa{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;pointer-events:auto}
+.pvo .pvbig{width:68px;height:68px;border-radius:50%;background:rgba(0,0,0,.62);color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 24px rgba(0,0,0,.35);transition:transform .15s}.pvo .pvbig:hover{transform:scale(1.06)}.pvo .pvbig .ic{width:32px;height:32px}
 /* 设置页 / 我的分享页 */
 .setv{position:fixed;inset:0;z-index:150;background:var(--bg);overflow:auto;opacity:0;transform:translateY(28px);transition:opacity .3s,transform .45s var(--ease);padding-bottom:70px}
 .setv.show{opacity:1;transform:none}
@@ -3320,6 +3819,7 @@ async function collectDrop(items) {
   for (var k = 0; k < entries.length; k++) await walk(entries[k], []);
   return out;
 }
+/* @@PURE-BEGIN */
 /* ================= 二进制解析（无 DOM 依赖）=================
  * 图片头探测、音频内嵌封面（MP3 ID3v2.2/2.3/2.4、FLAC、M4A）、MP4 布局与关键帧索引。
  * 所有解析都通过 rd(offset, length) 按需读取，只读取必要的字节范围，绝不读取整个文件。 */
@@ -3380,29 +3880,82 @@ function exifOrient(b, t, end) {
 }
 
 /* ---------- 按偏移读取：本地 File 直接切片；远程文件用 Range 请求 ---------- */
+/* 页面层请求追踪：每个 Range 读取都有 requestId（X-Gp-Req），可以和 Service Worker / Worker 的追踪、日志按 id 对应 */
+var PG = { n: 0, reqs: [] };
+function pgRid() { PG.n++; return 'pg' + (Date.now() % 1679616).toString(36) + PG.n.toString(36); }
+function pgNote(rec) { PG.reqs.push(rec); if (PG.reqs.length > 60) PG.reqs.shift(); }
+function pgSleep(ms, sig) {
+  return new Promise(function (res) {
+    var t = setTimeout(res, ms);
+    if (sig) sig.addEventListener('abort', function () { clearTimeout(t); res(); }, { once: true });
+  });
+}
+/**
+ * 读取 [off, off+len) 的一部分（服务器可以返回更短的 206：这是合法的，fetchBytes 会继续读取剩余部分）。
+ * 瞬时错误（网络层错误 / 5xx / 429 / 404 同步延迟）做最多 3 次的指数退避 + 随机抖动重试；其它 4xx 不重试。
+ */
+async function fetchPart(src, off, len, sig) {
+  var last;
+  for (var a = 0; a < 3; a++) {
+    if (sig && sig.aborted) throw new Error('已取消');
+    var rid = pgRid(), rec = { rid: rid, rg: off + '+' + len, t0: Date.now(), st: 0, n: 0, ms: 0, err: '', a: a };
+    try {
+      var h = { Range: 'bytes=' + off + '-' + (off + len - 1), 'X-Gp-Req': rid };
+      if (src.sw) h['X-Gp-Sw'] = '1'; // 让 Service Worker 用它的分段缓存响应（与播放器共用缓存）
+      var r = await fetch(src.url, { credentials: 'same-origin', headers: h, signal: sig });
+      rec.st = r.status;
+      var out;
+      if (r.status === 416) out = new Uint8Array(0);
+      else if (r.status === 206) {
+        var cr = /^bytes (\d+)-/.exec(r.headers.get('Content-Range') || '');
+        if (cr && parseInt(cr[1], 10) !== off) { try { await r.body.cancel(); } catch (e) {} var ce = new Error('Content-Range 与请求不一致'); ce.status = 502; throw ce; }
+        out = new Uint8Array(await r.arrayBuffer());
+      } else if (r.status === 200) {
+        // 服务器忽略了 Range（返回 200）：只读取需要的部分，然后立即停止下载
+        var rd = r.body.getReader(), skip = off, parts = [], got = 0;
+        try {
+          while (got < len) {
+            var x = await rd.read();
+            if (x.done) break;
+            var v = x.value;
+            if (skip > 0) { var cut = Math.min(skip, v.length); skip -= cut; v = v.subarray(cut); }
+            if (!v.length) continue;
+            if (v.length > len - got) v = v.subarray(0, len - got);
+            parts.push(v); got += v.length;
+          }
+        } finally { rd.cancel().catch(function () {}); }
+        out = new Uint8Array(got);
+        var pp = 0; parts.forEach(function (v2) { out.set(v2, pp); pp += v2.length; });
+      } else {
+        try { await r.body.cancel(); } catch (e) {}
+        var he = new Error('HTTP ' + r.status); he.status = r.status; throw he;
+      }
+      rec.n = out.length; rec.ms = Date.now() - rec.t0; pgNote(rec);
+      return out;
+    } catch (e) {
+      rec.err = String((e && e.message) || e).slice(0, 80); rec.ms = Date.now() - rec.t0; pgNote(rec);
+      if (sig && sig.aborted) throw e;
+      last = e;
+      var retry = !e.status || e.status >= 500 || e.status === 429 || e.status === 408 || e.status === 404; // 没有 status = 网络层错误（包括 ERR_HTTP2_PROTOCOL_ERROR）
+      if (!retry || a === 2) break;
+      await pgSleep(backoffMs(a), sig);
+    }
+  }
+  throw last;
+}
+/** 读取恰好 len 字节（文件末尾可能更少）。服务器 / Service Worker 返回较短的 206 时继续读取剩余部分，直到读满或文件结束。 */
 async function fetchBytes(src, off, len, sig) {
   if (src.file) return new Uint8Array(await src.file.slice(off, off + len).arrayBuffer());
-  var h = { Range: 'bytes=' + off + '-' + (off + len - 1) };
-  if (src.sw) h['X-Gp-Sw'] = '1'; // 让 Service Worker 用它的分段缓存响应（与播放器共用缓存）
-  var r = await fetch(src.url, { credentials: 'same-origin', headers: h, signal: sig });
-  if (r.status === 416) return new Uint8Array(0);
-  if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
-  if (r.status !== 200) throw new Error('HTTP ' + r.status);
-  // 服务器忽略了 Range（返回 200）：只读取需要的部分，然后立即停止下载
-  var rd = r.body.getReader(), skip = off, parts = [], got = 0;
-  try {
-    while (got < len) {
-      var x = await rd.read();
-      if (x.done) break;
-      var v = x.value;
-      if (skip > 0) { var cut = Math.min(skip, v.length); skip -= cut; v = v.subarray(cut); }
-      if (!v.length) continue;
-      if (v.length > len - got) v = v.subarray(0, len - got);
-      parts.push(v); got += v.length;
-    }
-  } finally { rd.cancel().catch(function () {}); }
-  var out = new Uint8Array(got), p = 0;
-  parts.forEach(function (v) { out.set(v, p); p += v.length; });
+  var parts = [], got = 0, guard = 0;
+  while (got < len && guard++ < 64) {
+    var p = await fetchPart(src, off + got, len - got, sig);
+    if (!p.length) break;
+    if (p.length > len - got) p = p.subarray(0, len - got);
+    parts.push(p); got += p.length;
+  }
+  if (parts.length === 1) return parts[0];
+  var out = new Uint8Array(got), pos = 0;
+  parts.forEach(function (v) { out.set(v, pos); pos += v.length; });
   return out;
 }
 /** 带窗口的读取器：小读取合并成 256KB 对齐的窗口（与 Worker 的块缓存对齐），避免为了几个字节发一次请求 */
@@ -3581,11 +4134,13 @@ async function audioCover(rd, size, ext) {
 }
 
 /* ---------- MP4 / MOV：moov 解析 → 时长 / 分辨率 / 编码 / 帧率 / 关键帧（时间 + 文件内真实字节偏移） ---------- */
+var MOOV_MAX = 16 * 1024 * 1024; // moov 超过它就不解析（限制内存和 CPU；播放本身不受影响）
+var SAMPLES_MAX = 4000000;
 function kids(b, s, e) {
   var out = [], p = s;
-  while (p + 8 <= e) {
+  while (p + 8 <= e && out.length < 4096) {
     var sz = u32be(b, p), hd = 8, t = latin(b, p + 4, p + 8);
-    if (sz === 1) { sz = u64be(b, p + 8); hd = 16; } else if (sz === 0) sz = e - p;
+    if (sz === 1) { if (p + 16 > e) break; sz = u64be(b, p + 8); hd = 16; } else if (sz === 0) sz = e - p;
     if (sz < hd || p + sz > e) break;
     out.push({ t: t, s: p + hd, e: p + sz });
     p += sz;
@@ -3593,52 +4148,156 @@ function kids(b, s, e) {
   return out;
 }
 function kid(b, box, t) { var a = kids(b, box.s, box.e); for (var i = 0; i < a.length; i++) if (a[i].t === t) return a[i]; return null; }
+function hex2(n) { return ('0' + (n & 255).toString(16)).slice(-2); }
+function pad2(n) { return ('0' + n).slice(-2); }
+/** 视频样本条目的编码家族：h264 / hevc / av1 / vp9 / vp8 / mpeg4 / prores / encrypted / unknown */
+function codecFamily(fc) {
+  if (/^avc[1-4]$/.test(fc)) return 'h264';
+  if (/^(hvc1|hev1|dvh1|dvhe)$/.test(fc)) return 'hevc';
+  if (fc === 'av01') return 'av1';
+  if (fc === 'vp09') return 'vp9';
+  if (fc === 'vp08') return 'vp8';
+  if (/^(mp4v|s263)$/.test(fc)) return 'mpeg4';
+  if (/^ap(ch|cn|cs|co|4h|4x)$/.test(fc)) return 'prores';
+  if (fc === 'encv' || fc === 'enca') return 'encrypted';
+  return 'unknown';
+}
+/** hvcC → RFC 6381 编码串，例如 hvc1.1.6.L93.B0（Main）/ hvc1.2.4.L120.B0（Main 10） */
+function hevcCodec(fc, b, c) {
+  var o = c.s;
+  if (o + 13 > c.e) return { codec: fc, bitDepth: 8 };
+  var sp = b[o + 1] >> 6, tier = (b[o + 1] >> 5) & 1, idc = b[o + 1] & 31, compat = u32be(b, o + 2), rev = 0, i;
+  for (i = 0; i < 32; i++) if ((compat >>> i) & 1) rev |= 1 << (31 - i);
+  rev = rev >>> 0;
+  var cons = []; for (i = 0; i < 6; i++) cons.push(b[o + 6 + i]);
+  while (cons.length && cons[cons.length - 1] === 0) cons.pop();
+  var s = fc + '.' + ['', 'A', 'B', 'C'][sp] + idc + '.' + rev.toString(16).toUpperCase() + '.' + (tier ? 'H' : 'L') + b[o + 12];
+  cons.forEach(function (x) { s += '.' + hex2(x).toUpperCase(); });
+  return { codec: s, bitDepth: o + 18 < c.e ? (b[o + 17] & 7) + 8 : 8, profile: idc };
+}
+function colorInfo(b, ents) { // colr(nclx) → 传输特性：16 = PQ（HDR10）/ 18 = HLG
+  for (var i = 0; i < ents.length; i++) {
+    if (ents[i].t === 'colr' && ents[i].e - ents[i].s >= 10 && latin(b, ents[i].s, ents[i].s + 4) === 'nclx') {
+      var tr = u16be(b, ents[i].s + 6);
+      return tr === 16 ? 'PQ' : (tr === 18 ? 'HLG' : '');
+    }
+  }
+  return '';
+}
+function esdsAot(b, c) { // esds → mp4a.40.<audioObjectType>；解析失败时按 AAC-LC
+  try {
+    var p = c.s + 4;
+    if (b[p] === 3) { p++; while (b[p] & 0x80) p++; p++; p += 2; var fl = b[p]; p++; if (fl & 0x80) p += 2; if (fl & 0x40) p += 1 + b[p]; if (fl & 0x20) p += 2; }
+    if (b[p] === 4) {
+      p++; while (b[p] & 0x80) p++; p++;
+      var oti = b[p]; p += 13;
+      if (oti === 0x6b || oti === 0x69) return 'mp3';
+      if (b[p] === 5) { p++; while (b[p] & 0x80) p++; p++; var aot = b[p] >> 3; if (aot === 31) aot = 32 + (((b[p] & 7) << 3) | (b[p + 1] >> 5)); return 'mp4a.40.' + aot; }
+      return 'mp4a.' + hex2(oti).toUpperCase();
+    }
+  } catch (e) {}
+  return 'mp4a.40.2';
+}
+/** 解析一条 trak：类型 / 样本条目 / RFC6381 编码串 / 位深 / HDR / 声道 */
+function parseTrack(b, trak) {
+  var md = kid(b, trak, 'mdia'), hd = md && kid(b, md, 'hdlr');
+  var h = hd ? latin(b, hd.s + 8, hd.s + 12) : '';
+  var t = { kind: h === 'vide' ? 'video' : (h === 'soun' ? 'audio' : (h || 'other')), fourcc: '', family: '', codec: '', bitDepth: 8, hdr: '', w: 0, h: 0, ch: 0, rate: 0, dv: false, trak: trak, mdia: md, stbl: null };
+  var minf = md && kid(b, md, 'minf'), stbl = minf && kid(b, minf, 'stbl');
+  t.stbl = stbl;
+  var stsd = stbl && kid(b, stbl, 'stsd');
+  if (!stsd || stsd.s + 16 > stsd.e) return t;
+  var es = stsd.s + 8, esz = u32be(b, es);
+  if (esz < 8 || es + esz > stsd.e) return t;
+  t.fourcc = latin(b, es + 4, es + 8);
+  var cs, cfg;
+  if (t.kind === 'video') {
+    t.family = codecFamily(t.fourcc); t.codec = t.fourcc;
+    t.w = u16be(b, es + 8 + 24); t.h = u16be(b, es + 8 + 26);
+    cs = es + 8 + 78;
+    var ch = kids(b, cs, es + esz);
+    t.hdr = colorInfo(b, ch);
+    t.dv = /^dv/.test(t.fourcc) || ch.some(function (x) { return x.t === 'dvcC' || x.t === 'dvvC'; });
+    if (t.family === 'h264' && (cfg = ch.filter(function (x) { return x.t === 'avcC'; })[0]) && cfg.s + 4 <= cfg.e) {
+      t.codec = t.fourcc + '.' + hex2(b[cfg.s + 1]) + hex2(b[cfg.s + 2]) + hex2(b[cfg.s + 3]);
+      t.profile = b[cfg.s + 1];
+    } else if (t.family === 'hevc' && (cfg = ch.filter(function (x) { return x.t === 'hvcC'; })[0])) {
+      var hv = hevcCodec(t.fourcc === 'dvh1' || t.fourcc === 'dvhe' ? 'hvc1' : t.fourcc, b, cfg);
+      t.codec = hv.codec; t.bitDepth = hv.bitDepth; t.profile = hv.profile;
+    } else if (t.family === 'av1' && (cfg = ch.filter(function (x) { return x.t === 'av1C'; })[0]) && cfg.s + 4 <= cfg.e) {
+      var pr = b[cfg.s + 1] >> 5, lv = b[cfg.s + 1] & 31, tr2 = b[cfg.s + 2] >> 7, hb = (b[cfg.s + 2] >> 6) & 1, tw = (b[cfg.s + 2] >> 5) & 1;
+      t.bitDepth = tw ? 12 : (hb ? 10 : 8);
+      t.codec = 'av01.' + pr + '.' + pad2(lv) + (tr2 ? 'H' : 'M') + '.' + pad2(t.bitDepth); t.profile = pr;
+    } else if (t.family === 'vp9' && (cfg = ch.filter(function (x) { return x.t === 'vpcC'; })[0]) && cfg.s + 8 <= cfg.e) {
+      t.bitDepth = b[cfg.s + 6] >> 4;
+      t.codec = 'vp09.' + pad2(b[cfg.s + 4]) + '.' + pad2(b[cfg.s + 5]) + '.' + pad2(t.bitDepth || 8); t.profile = b[cfg.s + 4];
+      if (cfg.s + 10 <= cfg.e && !t.hdr) { var vt = b[cfg.s + 9]; t.hdr = vt === 16 ? 'PQ' : (vt === 18 ? 'HLG' : ''); }
+    } else if (t.family === 'vp8') t.codec = 'vp8';
+    if (t.hdr || t.dv) t.dynamic = t.dv ? 'DolbyVision' : t.hdr;
+  } else if (t.kind === 'audio') {
+    t.ch = u16be(b, es + 8 + 16); t.rate = u32be(b, es + 8 + 24) >>> 16;
+    var fc = t.fourcc, v = u16be(b, es + 8 + 8); // 声音样本条目版本：1 / 2 的头更长
+    cs = es + 8 + 28 + (v === 1 ? 16 : (v === 2 ? 36 : 0));
+    var ac = kids(b, cs, es + esz);
+    t.family = fc === 'mp4a' ? 'aac' : (fc === 'Opus' ? 'opus' : (fc === 'fLaC' ? 'flac' : (fc === 'ac-3' ? 'ac3' : (fc === 'ec-3' ? 'eac3' : (fc === 'alac' ? 'alac' : (fc === 'enca' ? 'encrypted' : 'unknown'))))));
+    t.codec = fc === 'mp4a' ? ((cfg = ac.filter(function (x) { return x.t === 'esds'; })[0]) ? esdsAot(b, cfg) : 'mp4a.40.2') : ({ Opus: 'opus', fLaC: 'flac', 'ac-3': 'ac-3', 'ec-3': 'ec-3', alac: 'alac' }[fc] || fc);
+  }
+  return t;
+}
 /**
  * 关键帧偏移来自 stss（同步样本）+ stsc/stco(co64)/stsz（样本 → 块 → 文件偏移），时间来自 stts + ctts + elst。
  * 不做任何线性估算；片段化 MP4（moof）没有 stbl 样本表，返回 frag: true。
+ * 样本表不完整 / 被截断 / 前后不一致 / 偏移超出文件时一律放弃关键帧索引（res.err 说明原因），绝不给出错误的定位。
+ * moov 位于文件尾部也一样：mp4Layout 只读各层盒子头就能找到它，随后只读取 moov 本身。
  */
 async function mp4Index(rd, size) {
-  var lay = await mp4Layout(rd, size), res = { layout: lay, dur: 0, w: 0, h: 0, codec: '', fps: 0, kf: [], frag: false };
+  var lay = await mp4Layout(rd, size), res = { layout: lay, dur: 0, w: 0, h: 0, codec: '', fps: 0, kf: [], frag: false, tracks: [], video: null, audio: null, err: '' };
   if (!lay.moov) { res.err = '没有 moov'; return res; }
-  if (lay.moov.size > 32 * 1024 * 1024) { res.err = 'moov 过大'; return res; }
+  if (lay.moov.size > MOOV_MAX) { res.err = 'moov 过大（' + Math.round(lay.moov.size / 1048576) + 'MB），已跳过索引'; return res; }
   var b = await rd(lay.moov.off, lay.moov.size);
+  if (b.length < lay.moov.size) { res.err = 'moov 读取不完整（' + b.length + '/' + lay.moov.size + '）'; return res; }
   var moov = { s: 8, e: b.length };
   if (u32be(b, 0) === 1) moov.s = 16;
   var mvhd = kid(b, moov, 'mvhd'), mts = 1000;
   if (mvhd) { var v1 = b[mvhd.s] === 1; mts = u32be(b, mvhd.s + (v1 ? 20 : 12)) || 1000; res.dur = (v1 ? u64be(b, mvhd.s + 24) : u32be(b, mvhd.s + 16)) / mts; }
   if (kid(b, moov, 'mvex')) res.frag = true;
   var traks = kids(b, moov.s, moov.e).filter(function (x) { return x.t === 'trak'; }), tr = null;
-  for (var i = 0; i < traks.length && !tr; i++) {
-    var md = kid(b, traks[i], 'mdia'), hd = md && kid(b, md, 'hdlr');
-    if (hd && latin(b, hd.s + 8, hd.s + 12) === 'vide') tr = { trak: traks[i], mdia: md };
-  }
+  traks.slice(0, 32).forEach(function (x) {
+    var t = parseTrack(b, x);
+    res.tracks.push({ kind: t.kind, fourcc: t.fourcc, family: t.family, codec: t.codec, bitDepth: t.bitDepth, hdr: t.dynamic || '', w: t.w, h: t.h, ch: t.ch, rate: t.rate });
+    if (t.kind === 'video' && !tr && t.fourcc) { tr = t; res.video = res.tracks[res.tracks.length - 1]; }
+    if (t.kind === 'audio' && !res.audio) res.audio = res.tracks[res.tracks.length - 1];
+  });
   if (!tr) { res.err = '没有视频轨'; return res; }
+  res.codec = tr.codec;
   var tk = kid(b, tr.trak, 'tkhd');
   if (tk) { res.w = u32be(b, tk.e - 8) / 65536; res.h = u32be(b, tk.e - 4) / 65536; }
+  if (!res.w) { res.w = tr.w; res.h = tr.h; }
   var mdhd = kid(b, tr.mdia, 'mdhd'), ts = 1000, mdur = 0;
   if (mdhd) { var m1 = b[mdhd.s] === 1; ts = u32be(b, mdhd.s + (m1 ? 20 : 12)) || 1000; mdur = m1 ? u64be(b, mdhd.s + 24) : u32be(b, mdhd.s + 16); }
-  var minf = kid(b, tr.mdia, 'minf'), stbl = minf && kid(b, minf, 'stbl');
+  var stbl = tr.stbl;
   if (!stbl) { res.err = '没有样本表'; return res; }
-  var stsd = kid(b, stbl, 'stsd');
-  if (stsd && stsd.s + 16 <= stsd.e) {
-    var fc = latin(b, stsd.s + 12, stsd.s + 16);
-    res.codec = fc;
-    var cfg = kids(b, stsd.s + 8 + 8 + 78, Math.min(stsd.e, stsd.s + 8 + u32be(b, stsd.s + 8))).filter(function (x) { return x.t === 'avcC'; })[0];
-    if (cfg && fc.indexOf('avc') === 0) res.codec = fc + '.' + [b[cfg.s + 1], b[cfg.s + 2], b[cfg.s + 3]].map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
-  }
   var stts = kid(b, stbl, 'stts'), stss = kid(b, stbl, 'stss'), ctts = kid(b, stbl, 'ctts'), stsz = kid(b, stbl, 'stsz'), stsc = kid(b, stbl, 'stsc');
   var stco = kid(b, stbl, 'stco'), co64 = kid(b, stbl, 'co64');
-  if (!stts || !stsz || !stsc || !(stco || co64)) { res.err = '样本表不完整'; return res; }
+  if (!stts || !stsz || !stsc || !(stco || co64)) { res.err = res.frag ? '' : '样本表不完整'; return res; }
   var nSamples = u32be(b, stsz.s + 8), uniform = u32be(b, stsz.s + 4);
-  if (mdur > 0) res.fps = +(nSamples / (mdur / ts)).toFixed(3);
-  var syncs = [];
-  if (stss) { var sc = u32be(b, stss.s + 4); for (var q = 0; q < sc; q++) syncs.push(u32be(b, stss.s + 8 + q * 4)); }
-  else for (var z = 1; z <= nSamples; z++) syncs.push(z); // 没有 stss：每一帧都是关键帧
+  if (nSamples > SAMPLES_MAX) { res.err = '样本过多'; return res; }
+  if (mdur > 0 && nSamples) res.fps = +(nSamples / (mdur / ts)).toFixed(3);
+  // 完整性：每张表声明的条目数必须能装进盒子里（被截断的 moov / 损坏的文件在这里被拒绝，而不是读出越界的垃圾数）
+  var tc = u32be(b, stts.s + 4), cc = ctts ? u32be(b, ctts.s + 4) : 0, scc = u32be(b, stsc.s + 4), sc = stss ? u32be(b, stss.s + 4) : 0;
+  var cot = co64 || stco, nChunks = u32be(b, cot.s + 4), osz = co64 ? 8 : 4;
+  if (stsz.s + 12 + (uniform ? 0 : nSamples * 4) > stsz.e || stts.s + 8 + tc * 8 > stts.e || stsc.s + 8 + scc * 12 > stsc.e || cot.s + 8 + nChunks * osz > cot.e ||
+      (ctts && ctts.s + 8 + cc * 8 > ctts.e) || (stss && stss.s + 8 + sc * 4 > stss.e)) { res.err = '样本表被截断或损坏'; return res; }
+  var syncs = [], z;
+  if (stss) { for (var q = 0; q < sc; q++) syncs.push(u32be(b, stss.s + 8 + q * 4)); }
+  else for (z = 1; z <= nSamples; z++) syncs.push(z); // 没有 stss：每一帧都是关键帧
   if (syncs.length > 200000) { res.err = '样本过多'; return res; }
-  // 1) 时间：stts（DTS）+ ctts（PTS 偏移）。同步样本号是递增的，所以两个游标只需向前走一遍
-  var sttsE = [], ctE = [], tc = u32be(b, stts.s + 4), cc = ctts ? u32be(b, ctts.s + 4) : 0, e1;
-  for (e1 = 0; e1 < tc; e1++) sttsE.push([u32be(b, stts.s + 8 + e1 * 8), u32be(b, stts.s + 12 + e1 * 8)]);
-  for (e1 = 0; e1 < cc; e1++) ctE.push([u32be(b, ctts.s + 8 + e1 * 8), u32be(b, ctts.s + 12 + e1 * 8) | 0]);
+  for (z = 0; z < syncs.length; z++) if (syncs[z] < 1 || syncs[z] > nSamples || (z && syncs[z] <= syncs[z - 1])) { res.err = '同步样本表不一致'; return res; }
+  // 1) 时间：stts（DTS）+ ctts（PTS 偏移；版本 0 为无符号，版本 1 为有符号）。同步样本号是递增的，所以两个游标只需向前走一遍
+  var sttsE = [], ctE = [], e1, sumS = 0, cv = ctts ? b[ctts.s] : 0;
+  for (e1 = 0; e1 < tc; e1++) { sttsE.push([u32be(b, stts.s + 8 + e1 * 8), u32be(b, stts.s + 12 + e1 * 8)]); sumS += sttsE[e1][0]; }
+  if (sumS !== nSamples) { res.err = '时间表与样本数不一致'; return res; }
+  for (e1 = 0; e1 < cc; e1++) { var co = u32be(b, ctts.s + 12 + e1 * 8); ctE.push([u32be(b, ctts.s + 8 + e1 * 8), cv === 0 ? co : (co | 0)]); }
   var si = 0, sStart = 1, sAcc = 0, ci = 0, cStart = 1, times = new Array(syncs.length);
   for (var k = 0; k < syncs.length; k++) {
     var no = syncs[k];
@@ -3649,21 +4308,26 @@ async function mp4Index(rd, size) {
   }
   // 2) 编辑列表：把媒体时间换算为呈现时间（只处理最常见的“起始偏移 / 空编辑”）
   var delay = 0, shift = 0, edts = kid(b, tr.trak, 'edts'), elst = edts && kid(b, edts, 'elst');
-  if (elst) {
+  if (elst && elst.s + 8 <= elst.e) {
     var ev = b[elst.s], ec = u32be(b, elst.s + 4), pos = elst.s + 8, mt0 = null;
-    for (var x = 0; x < Math.min(ec, 2); x++) {
+    for (var x = 0; x < Math.min(ec, 2) && pos + (ev === 1 ? 20 : 12) <= elst.e; x++) {
       var segd, mtm;
-      if (ev === 1) { segd = u64be(b, pos); mtm = u32be(b, pos + 8) === 0xffffffff ? -1 : u64be(b, pos + 8); pos += 20; }
+      if (ev === 1) { segd = u64be(b, pos); mtm = (u32be(b, pos + 8) === 0xffffffff && u32be(b, pos + 12) === 0xffffffff) ? -1 : u64be(b, pos + 8); pos += 20; }
       else { segd = u32be(b, pos); mtm = u32be(b, pos + 4) | 0; pos += 12; }
       if (mtm === -1) delay += segd / mts; else { mt0 = mtm; break; }
     }
     if (mt0 != null) shift = mt0;
   }
-  // 3) 字节偏移：stsc / stco / stsz
+  // 3) 字节偏移：stsc / stco(co64) / stsz。64 位偏移用 Number 精确表示到 2^53（足够 8PB）
   var cOffs = function (i2) { return co64 ? u64be(b, co64.s + 8 + i2 * 8) : u32be(b, stco.s + 8 + i2 * 4); };
-  var nChunks = u32be(b, (co64 || stco).s + 4), scc = u32be(b, stsc.s + 4);
-  var runs = []; for (var r1 = 0; r1 < scc; r1++) runs.push([u32be(b, stsc.s + 8 + r1 * 12), u32be(b, stsc.s + 12 + r1 * 12)]);
-  var sizeOf = function (n) { return uniform || u32be(b, stsz.s + 12 + (n - 1) * 4); };
+  var runs = []; for (var r1 = 0; r1 < scc; r1++) {
+    runs.push([u32be(b, stsc.s + 8 + r1 * 12), u32be(b, stsc.s + 12 + r1 * 12)]);
+    if (runs[r1][0] < 1 || runs[r1][1] < 1 || (r1 === 0 ? runs[0][0] !== 1 : runs[r1][0] <= runs[r1 - 1][0])) { res.err = '块映射表不一致'; return res; }
+  }
+  if (!runs.length || !nChunks) { res.err = '块映射表为空'; return res; }
+  var per = 0; for (var c0 = 1, rr = 0; c0 <= nChunks; c0++) { while (rr + 1 < runs.length && runs[rr + 1][0] <= c0) rr++; per += runs[rr][1]; }
+  if (per !== nSamples) { res.err = '块映射与样本数不一致'; return res; }
+  var sizeOf = function (n) { return uniform || u32be(b, stsz.s + 8 + n * 4); }; // 样本号从 1 开始：第 n 个样本在 stsz.s + 12 + (n - 1) * 4
   var kf = [], chunk = 1, first = 1, ri = 0;
   for (var j = 0; j < syncs.length; j++) {
     var s = syncs[j];
@@ -3675,6 +4339,7 @@ async function mp4Index(rd, size) {
     }
     var off2 = cOffs(chunk - 1);
     for (var n2 = first; n2 < s; n2++) off2 += sizeOf(n2);
+    if (!(off2 >= 0 && off2 < size)) { res.err = '关键帧偏移超出文件范围（文件被截断？）'; res.kf = []; return res; }
     var t = Math.max(0, (times[j] - shift) / ts + delay);
     kf.push([+t.toFixed(3), off2]);
   }
@@ -3682,6 +4347,148 @@ async function mp4Index(rd, size) {
   res.kf = kf;
   return res;
 }
+
+/* ================= 视频编码兼容性（0.1.3b） =================
+ * 目标：HEVC 等浏览器无法解码的视频，不能“只有声音、一直转圈”。判断依据（按可信度）：
+ *   1) MediaCapabilities.decodingInfo（带分辨率 / 位深 / HDR 配置）   2) canPlayType(video/mp4; codecs="…")   3) 播放后 videoWidth === 0
+ * 绝不通过改写 MIME / Codec 字符串去“假装” HEVC 变成 H.264；Gitpan 不转码。 */
+var FAMILY_NAME = { h264: 'H.264 / AVC', hevc: 'HEVC / H.265', av1: 'AV1', vp9: 'VP9', vp8: 'VP8', mpeg4: 'MPEG-4 Visual', prores: 'Apple ProRes', encrypted: '加密（DRM）', unknown: '未知编码' };
+function trackLabel(t) {
+  if (!t) return '';
+  var p = [FAMILY_NAME[t.family] || t.fourcc || '未知编码'];
+  if (t.family === 'hevc' || t.family === 'av1' || t.family === 'vp9') p.push(t.bitDepth + '-bit');
+  if (t.hdr) p.push(t.hdr === 'DolbyVision' ? 'Dolby Vision' : (t.hdr === 'PQ' ? 'HDR10 / PQ' : 'HLG HDR'));
+  if (t.w && t.h) p.push(Math.round(t.w) + '×' + Math.round(t.h));
+  if (t.codec && t.codec !== t.fourcc) p.push(t.codec);
+  return p.join(' · ');
+}
+/**
+ * 评估视频轨能否在当前浏览器解码。env = { canPlayType(type), decodingInfo(config) }（可注入，便于测试）。
+ * 返回 { state: 'supported' | 'maybe' | 'unsupported' | 'unknown' | 'none', how, label, detail }
+ */
+async function assessVideo(track, env, fps) {
+  if (!track) return { state: 'none', how: '', label: '', detail: '没有视频轨' };
+  var label = trackLabel(track);
+  if (track.family === 'encrypted') return { state: 'unsupported', how: 'drm', label: label, detail: '视频轨受 DRM 加密保护，无法在网页中解码播放。' };
+  if (track.family === 'unknown' || !track.codec) return { state: 'unknown', how: '', label: label, detail: '无法识别的视频编码（' + (track.fourcc || '?') + '），将交给浏览器尝试播放。' };
+  var mime = 'video/mp4; codecs="' + track.codec + '"';
+  var cpt = '';
+  try { cpt = env.canPlayType ? env.canPlayType(mime) : ''; } catch (e) {}
+  var di = null;
+  if (env.decodingInfo) {
+    try {
+      var cfg = { type: 'file', video: { contentType: mime, width: Math.round(track.w) || 1920, height: Math.round(track.h) || 1080, bitrate: 8e6, framerate: fps || 30 } };
+      if (track.hdr === 'PQ') { cfg.video.transferFunction = 'pq'; cfg.video.colorGamut = 'rec2020'; }
+      else if (track.hdr === 'HLG') { cfg.video.transferFunction = 'hlg'; cfg.video.colorGamut = 'rec2020'; }
+      di = await env.decodingInfo(cfg);
+    } catch (e) { di = null; }
+  }
+  if (di && di.supported === false) return { state: 'unsupported', how: 'mediacapabilities', label: label, detail: unsupportedHelp(track) };
+  if (di && di.supported) return { state: 'supported', how: 'mediacapabilities', label: label, detail: '', smooth: !!di.smooth, efficient: !!di.powerEfficient };
+  if (cpt === '') return { state: 'unsupported', how: 'canPlayType', label: label, detail: unsupportedHelp(track) };
+  return { state: cpt === 'probably' ? 'supported' : 'maybe', how: 'canPlayType', label: label, detail: '' };
+}
+function unsupportedHelp(t) {
+  var name = FAMILY_NAME[t.family] || t.fourcc;
+  var s = '此视频的画面轨道（' + trackLabel(t) + '）当前浏览器无法解码，所以只能听到声音、看不到画面。';
+  if (t.family === 'hevc') s += '可以尝试：① 使用支持 HEVC 的浏览器（Safari；新版 Chrome / Edge 在有硬件解码的电脑上通常可用）；② Windows 上安装“HEVC 视频扩展”并确认显卡支持；③ 下载原文件，用本地播放器（VLC、PotPlayer 等）播放。' + (t.bitDepth > 8 || t.hdr ? '该视频为 ' + t.bitDepth + '-bit' + (t.hdr ? ' HDR' : '') + '，对解码器要求更高，部分设备只支持普通 8-bit HEVC。' : '');
+  else if (t.family === 'av1') s += '请使用较新的 Chrome / Edge / Firefox，或下载原文件播放。';
+  else s += '请下载原文件，用本地播放器播放。';
+  return s + ' Gitpan 不会也无法在服务端转码。';
+}
+/** 播放后仍然没有画面（videoWidth === 0）但有声音 / 时间在走：视频轨没有被解码 */
+function noPictureAfterPlay(vd) { return vd.readyState >= 2 && vd.videoWidth === 0 && vd.duration > 0; }
+
+/* ================= 播放器状态机（纯函数，便于测试） =================
+ * 每个播放会话有唯一 sid；事件带 sid，不属于当前会话的事件（上一个视频 / 上一次打开遗留的 loadedmetadata、canplay、seeked、error…）一律忽略。
+ * 状态：idle / loading-metadata / loading-first-frame / ready / playing / buffering / seeking / paused / unsupported / error */
+var PS_SPIN = { 'loading-metadata': 1, 'loading-first-frame': 1, buffering: 1, seeking: 1 };
+function psNew(sid) { return { sid: sid, state: 'idle', want: false, started: false, meta: false, first: false, needClick: false, seekGen: 0, target: -1, recoveries: 0, fx: '', err: '', audioOnly: false, waits: 0, slow: false }; }
+function psClassify(code) { // MediaError.code
+  return code === 4 ? 'src' : (code === 3 ? 'decode' : (code === 2 ? 'network' : (code === 1 ? 'aborted' : 'unknown')));
+}
+function psReduce(s, ev) {
+  if (ev.sid !== undefined && ev.sid !== s.sid) return s; // 旧会话的事件
+  var n = {}, k; for (k in s) n[k] = s[k];
+  n.fx = '';
+  if (s.state === 'unsupported' && ev.t !== 'open' && ev.t !== 'retry' && ev.t !== 'error') { // 已判定视频轨不可解码：后续播放事件只更新标记，不把界面改回“播放中”
+    if (ev.t === 'playing') n.started = true;
+    if (ev.t === 'seeking') { n.seekGen++; n.target = ev.time; }
+    return n;
+  }
+  switch (ev.t) {
+    case 'open': n.state = 'loading-metadata'; n.want = !!ev.autoplay; break;
+    case 'metadata':
+      n.meta = true; n.slow = false;
+      if (n.state === 'loading-metadata') n.state = 'loading-first-frame';
+      break;
+    case 'loadeddata':
+      n.first = true; n.slow = false;
+      if (n.state === 'loading-metadata' || n.state === 'loading-first-frame') n.state = n.want && !n.needClick ? 'loading-first-frame' : 'ready';
+      break;
+    case 'canplay':
+      n.slow = false;
+      if (ev.playingNow && (n.state === 'loading-metadata' || n.state === 'loading-first-frame' || n.state === 'buffering' || n.state === 'seeking')) { n.state = 'playing'; n.started = true; }
+      else if (!ev.playingNow && !n.want && (n.state === 'loading-metadata' || n.state === 'loading-first-frame')) n.state = 'ready';
+      break;
+    case 'play-requested': n.want = true; n.needClick = false; break;
+    case 'play-rejected':
+      if (ev.name === 'NotAllowedError') { n.want = false; n.needClick = true; n.state = n.first || n.meta ? 'ready' : n.state; }
+      else if (ev.name === 'NotSupportedError') { n.state = 'error'; n.err = '浏览器无法播放此视频（不支持的格式或编码）'; }
+      // AbortError：play() 被后来的 load() / seek 打断，属于正常现象，不是错误
+      break;
+    case 'playing': n.state = 'playing'; n.started = true; n.want = true; n.needClick = false; n.slow = false; break;
+    case 'pause': if (n.state === 'playing' || n.state === 'buffering') { n.state = 'paused'; n.want = false; } break;
+    case 'ended': n.state = 'paused'; n.want = false; break;
+    case 'waiting': n.waits++; if (n.state === 'playing') n.state = 'buffering'; break;
+    case 'seeking': n.seekGen++; n.target = ev.time; if (n.meta && n.state !== 'unsupported' && n.state !== 'error') n.state = 'seeking'; break;
+    case 'seeked':
+      if (ev.gen !== undefined && ev.gen !== n.seekGen) break; // 过期代数的 seeked：连续拖动时只有最后一次有效，旧的完成事件不能改变状态 / 清除目标
+      if (n.state === 'seeking') n.state = ev.playingNow ? 'playing' : (n.want ? 'buffering' : (n.started ? 'paused' : 'ready'));
+      n.target = -1;
+      break;
+    case 'stall': if (n.state !== 'playing' && n.state !== 'paused' && n.state !== 'ready') { if (ev.level === 'hard') { n.state = 'error'; n.err = ev.msg || '长时间没有收到数据，请检查网络后重试'; } else n.slow = true; } break;
+    case 'unsupported-video': n.state = 'unsupported'; n.err = ev.msg || ''; n.audioOnly = !!ev.audioOk; n.want = false; break;
+    case 'error': {
+      var kind = psClassify(ev.code);
+      if (kind === 'aborted') break;
+      if (kind === 'src' && ev.codecBad) { n.state = 'unsupported'; n.err = ev.msg || ''; break; }
+      if ((kind === 'network' || kind === 'decode' || (kind === 'src' && !ev.codecBad)) && n.recoveries < 2 && n.meta) { n.recoveries++; n.fx = 'recover'; n.state = 'loading-metadata'; break; } // 受控重建：保留目标时间
+      n.state = 'error'; n.err = ev.msg || (kind === 'src' ? '浏览器无法播放此视频格式' : '视频加载失败');
+      break;
+    }
+    case 'retry': n.state = 'loading-metadata'; n.err = ''; n.recoveries = 0; n.fx = 'recover'; break;
+    default: break;
+  }
+  return n;
+}
+/** 看门狗：根据当前状态已持续的毫秒数给出提示级别（soft：显示“仍在等待”，hard：转为错误并提供重试，不会无限转圈） */
+function psStallLevel(state, ms) {
+  var lim = { 'loading-metadata': [12000, 45000], 'loading-first-frame': [10000, 40000], buffering: [10000, 40000], seeking: [8000, 30000] }[state];
+  if (!lim) return '';
+  return ms >= lim[1] ? 'hard' : (ms >= lim[0] ? 'soft' : '');
+}
+function psLabel(s, hasMoovTail) {
+  var m = { idle: '', 'loading-metadata': hasMoovTail ? '正在读取视频信息（元数据在文件末尾，需要先读取尾部）…' : '正在读取视频信息…', 'loading-first-frame': '正在加载首帧…', ready: s.needClick ? '浏览器阻止了自动播放，请点击播放' : '就绪', playing: '', buffering: '缓冲中…', seeking: '正在跳转…', paused: '', unsupported: s.err, error: s.err }[s.state] || '';
+  if (s.slow && PS_SPIN[s.state]) m += '（比平时慢，仍在等待数据…）';
+  return m;
+}
+/** 拖动代数：连续拖动时只有最后一次是有效的；用它保护所有异步续作（恢复位置、预取提示等） */
+function seekTracker() {
+  var gen = 0, target = -1;
+  return {
+    start: function (t) { gen++; target = t; return gen; },
+    isCurrent: function (g) { return g === gen; },
+    done: function (g) { if (g === gen) target = -1; },
+    get gen() { return gen; },
+    get target() { return target; },
+  };
+}
+/** 受控重建时应该回到的时间：如果还有未完成的拖动，目标就是最后一次拖动的位置，而不是旧位置 */
+function resumeTime(tracker, currentTime) { return tracker.target >= 0 ? tracker.target : (currentTime || 0); }
+/** 页面端请求重试的退避：指数 + 0.5–1 倍随机抖动，有上限 */
+function backoffMs(a) { return Math.round(Math.min(3000, 250 * Math.pow(2, a)) * (0.5 + Math.random() * 0.5)); }
+/* @@PURE-END */
 /* ================= 缩略图 =================
  * 在浏览器里生成：图片缩放、视频取帧、音频读取内嵌封面（mp3 / flac / m4a）。
  *
@@ -3706,6 +4513,7 @@ var GPM = { thumb: { jobs: 0, genMs: 0, decodeMs: 0, decodeN: 0, hit: 0, tinyHit
 function gpMark(name) { GPM.marks[name] = performance.now(); }
 function gpSpan(from, to) { return GPM.marks[to] && GPM.marks[from] ? Math.round(GPM.marks[to] - GPM.marks[from]) : null; }
 try { window.GPM = GPM; } catch (e) {}
+try { performance.setResourceTimingBufferSize(1500); } catch (e) {} // 诊断要统计 /api/file 请求（是否经过 SW）：默认的 250 条缓冲很快会满
 
 /* ---------- 设备能力 ---------- */
 var DEV = (function () {
@@ -4152,7 +4960,7 @@ function thumbPick() {
 }
 function thumbPump() {
   thumbTune();
-  while (TH.run < TH.max) {
+  while (TH.run < TH.max && !(TH.hold > 0)) { // 视频预览刚打开时暂停启动新的缩略图任务（已在运行的继续），避免和播放器抢连接
     var j = thumbPick();
     if (!j) break;
     TH.run++;
@@ -4348,19 +5156,19 @@ function swStats() { // 向 Service Worker 请求缓存统计（1.5 秒超时）
   });
 }
 /* 音视频地址：Service Worker 已接管页面时附带 mt / sg / cm 参数，由它拆分成与 GitHub 分片对齐的分段并发下载、缓存 */
-function mediaURL(id) {
+function mediaURL(id, sid) {
   var u = fileURL(id);
   if (!swCtl()) return u;
   var p = mediaProfile();
-  return u + '&mt=' + p.conc + '&sg=' + p.seg + '&cm=' + Math.round(p.cap / 1048576);
+  return u + '&mt=' + p.conc + '&sg=' + p.seg + '&cm=' + Math.round(p.cap / 1048576) + (sid ? '&sid=' + sid : '');
 }
 /** 彻底释放一个 <audio> / <video>：暂停、清空 src（中断下载）、load() 释放解码器、移出 DOM，并通知 SW 放弃预读 */
-function releaseMedia(m, key) {
+function releaseMedia(m, key, sid) {
   if (!m) return;
   try { m.pause(); } catch (e) {}
   try { m.removeAttribute('src'); m.removeAttribute('poster'); m.load(); } catch (e) {}
   if (m.parentNode) m.parentNode.removeChild(m);
-  if (key) swPost({ t: 'release', k: key });
+  if (key) swPost({ t: 'release', k: key, sid: sid || '' }); // 带会话 id：重新打开同一个视频时，旧播放器迟到的 release 不会影响新会话
 }
 /* MP4 关键帧索引缓存（IndexedDB 的 kf 存储，轻量 JSON） */
 function kfGet(k) {
@@ -4374,23 +5182,24 @@ function fmtDur(s) { s = Math.round(s); var h = Math.floor(s / 3600), m = Math.f
 /** 分析 MP4 / MOV 的 moov：布局（是否 Fast Start）、编码、分辨率、关键帧索引。结果缓存，并把关键帧索引交给 SW 用于拖动预取。 */
 async function analyzeVideo(it, sig) {
   if (!/^(mp4|m4v|mov)$/.test(extOf(it.n))) return null;
-  var ck = it.id + '|' + it.s + '|kf1', idx = await kfGet(ck);
+  var ck = it.id + '|' + it.s + '|kf2', idx = await kfGet(ck); // 0.1.3b：解析结果增加了轨道 / 编码信息，旧缓存（kf1）自动失效并重新解析一次
   if (!idx) {
     var src = { url: mediaURL(it.id), size: it.s, sw: !!swCtl() }; // 走 SW 的分段缓存：moov 所在分段播放器已经下载过，直接命中
     var r = await mp4Index(bufReader(src, sig), it.s);
-    idx = { layout: { brand: r.layout.brand, fastStart: r.layout.fastStart, moov: r.layout.moov, mdat: r.layout.mdat }, dur: r.dur, w: r.w, h: r.h, codec: r.codec, fps: r.fps, frag: r.frag, err: r.err || '', kf: r.kf.slice(0, 20000) };
-    if (!idx.err || idx.frag) kfPut(ck, idx);
+    idx = { layout: { brand: r.layout.brand, fastStart: r.layout.fastStart, moov: r.layout.moov, mdat: r.layout.mdat }, dur: r.dur, w: r.w, h: r.h, codec: r.codec, fps: r.fps, frag: r.frag, err: r.err || '', kf: r.kf.slice(0, 20000), video: r.video, audio: r.audio, tracks: r.tracks };
+    if (!idx.err || idx.frag || idx.video) kfPut(ck, idx); // 即使关键帧索引不可用（例如样本表不完整），轨道 / 编码信息仍然有用
   }
-  if (idx.kf && idx.kf.length) swPost({ t: 'kf', k: fileURL(it.id), idx: idx.kf });
+  if (idx.kf && idx.kf.length) swPost({ t: 'kf', k: fileURL(it.id), idx: idx.kf, dur: idx.dur });
   return idx;
 }
 function videoInfo(it, idx) {
   var p = [extOf(it.n).toUpperCase()], advice = '';
   if (idx.w) p.push(Math.round(idx.w) + '×' + Math.round(idx.h));
-  if (idx.codec) p.push(idx.codec);
+  if (idx.video) p.push(trackLabel(idx.video)); else if (idx.codec) p.push(idx.codec);
+  if (idx.audio) p.push('音频 ' + (idx.audio.codec || idx.audio.fourcc) + (idx.audio.ch ? ' ' + idx.audio.ch + 'ch' : ''));
   if (idx.fps) p.push(idx.fps + ' fps');
   if (idx.dur) p.push(fmtDur(idx.dur));
-  if (idx.kf && idx.kf.length) p.push('关键帧 ' + idx.kf.length);
+  if (idx.kf && idx.kf.length) p.push('关键帧 ' + idx.kf.length); else if (idx.err && !idx.frag) p.push('无关键帧索引（' + idx.err + '）');
   if (idx.frag) p.push('分片 MP4');
   else if (idx.layout && idx.layout.moov && !idx.layout.fastStart) {
     p.push('moov 在文件末尾');
@@ -4446,43 +5255,153 @@ function openPreview(item) {
       im.src = url; wrap.appendChild(im);
       cleans.push(function () { im.onload = im.onerror = null; im.removeAttribute('src'); }); // 快速切换时中断尚未完成的大图下载
     } else if (typ === 'video') {
-      // preload=metadata：打开预览只读取元数据，用户点击播放后才开始读取媒体数据并初始化解码器
-      var vd = el('video', { controls: true, playsinline: true, preload: 'metadata' });
+      /* 播放会话：sid 唯一；所有事件都经过 dispatch → psReduce，不属于当前会话的事件被忽略。
+       * 普通 seek 只改 currentTime，不会重设 src / 不会 load()；只有“确实需要恢复媒体管线”时才受控重建（最多 2 次，保留目标时间）。 */
+      var sid = uid(), ps = psNew(sid), tracker = seekTracker(), autoplay = ls('gp_autoplay') !== '0';
+      var vd = el('video', { controls: true, playsinline: true, preload: autoplay ? 'auto' : 'metadata' });
       cleans.push(rememberVolume(vd));
-      var t0 = performance.now(), seekAt = 0, played = 0, firstFrame = false;
-      var md = GPM.media; md.init = md.init || []; md.first = md.first || []; md.play = md.play || []; md.seek = md.seek || [];
-      on(vd, 'error', function () { if (my !== seq) return; if (vd.src.indexOf('&mt=') > 0) { vd.src = url; vd.load(); } else fail('浏览器无法播放此视频格式，请下载后观看'); });
-      on(vd, 'loadedmetadata', function () { md.init.push(Math.round(performance.now() - t0)); });
-      on(vd, 'loadeddata', function () { if (!firstFrame) { firstFrame = true; md.first.push(Math.round(performance.now() - t0)); } });
-      on(vd, 'play', function () { if (!played) played = performance.now(); });
-      on(vd, 'playing', function () { if (played) { md.play.push(Math.round(performance.now() - played)); played = -1; } if (seekAt) { md.seek.push(Math.round(performance.now() - seekAt)); seekAt = 0; } });
-      on(vd, 'canplay', function () { if (seekAt && vd.readyState >= 3 && vd.paused) { md.seek.push(Math.round(performance.now() - seekAt)); seekAt = 0; } });
-      on(vd, 'seeking', function () { seekAt = performance.now(); swPost({ t: 'seek', k: key, time: vd.currentTime }); }); // 提前告诉 SW：放弃旧位置的预读，必要时预取目标关键帧
-      peek(function (u) { if (!vd.currentTime && vd.readyState < 2) vd.poster = u; });
-      vd.src = mediaURL(it.id); wrap.appendChild(vd); requestAnimationFrame(ready);
-      cleans.push(function () { releaseMedia(vd, key); });
-      // 容器分析（布局 / 编码 / 关键帧索引）：元数据就绪、浏览器空闲时进行一次，结果缓存
-      var aac = new AbortController(), chip = null, frames = null;
-      cleans.push(function () { aac.abort(); });
+      var t0 = performance.now(), seekAt = 0, played = 0, firstFrame = false, stateSince = performance.now(), lastLvl = '', pend = null, info = null, verdict = null, picChk = 0;
+      var md = GPM.media; md.init = md.init || []; md.first = md.first || []; md.play = md.play || []; md.seek = md.seek || []; md.waits = md.waits || 0; md.errs = md.errs || []; md.playRes = md.playRes || []; md.recovers = md.recovers || 0; md.sessions = md.sessions || [];
+      var mt = { sid: sid, name: it.n, ctl: !!swCtl(), t0: Date.now(), ev: {}, playCalls: 0, playRes: '', waits: 0, state: 'idle' };
+      md.sessions.push(mt); if (md.sessions.length > 8) md.sessions.shift();
+      var mark = function (n) { if (mt.ev[n] === undefined) mt.ev[n] = Math.round(performance.now() - t0); };
+      /* 覆盖层：加载 / 缓冲 / 跳转显示转圈 + 文字；自动播放被拒显示“点击播放”；错误 / 不支持显示原因与操作。播放中不遮挡画面。 */
+      var ovSpin = el('div', { class: 'spin' }), ovMsg = el('div', { class: 'pvom' }), ovAct = el('div', { class: 'pvoa' });
+      var ov = el('div', { class: 'pvo' }, ovSpin, ovMsg, ovAct);
+      var hold = true; TH.hold = (TH.hold | 0) + 1; // 预览打开期间暂停启动新的缩略图任务，别和播放器抢连接
+      function relHold() { if (hold) { hold = false; TH.hold--; thumbPump(); } }
+      cleans.push(relHold); var holdTm = setTimeout(relHold, 10000); cleans.push(function () { clearTimeout(holdTm); });
+      function dlBtn2() { return el('button', { class: 'btn', onclick: function () { download(fileURL(it.id, true)); } }, icon('download'), '下载原文件'); }
+      function paint() {
+        var s = ps, spin = !!PS_SPIN[s.state], blk = s.state === 'error' || (s.state === 'unsupported' && !s.audioOnly);
+        var tail = !!(info && info.layout && info.layout.moov && !info.layout.fastStart);
+        var msg = psLabel(s, tail), show = spin || blk || s.state === 'unsupported' || (s.state === 'ready' && s.needClick);
+        mt.state = s.state;
+        ov.classList.toggle('on', show); ov.classList.toggle('blk', blk);
+        ovSpin.style.display = spin ? '' : 'none';
+        ovMsg.textContent = show ? msg : '';
+        ovAct.innerHTML = '';
+        if (s.state === 'ready' && s.needClick) ovAct.appendChild(el('button', { class: 'pvbig', 'aria-label': '点击播放', title: '点击播放', onclick: function () { playNow(); } }, icon('play')));
+        if (s.state === 'error') { ovAct.appendChild(el('button', { class: 'btn pri', onclick: function () { dispatch({ t: 'retry' }); } }, '重试')); ovAct.appendChild(dlBtn2()); }
+        if (s.state === 'unsupported') {
+          if (s.audioOnly) ovAct.appendChild(el('button', { class: 'btn', onclick: function () { ov.classList.remove('on'); if (vd.paused) playNow(); } }, '仅播放音频'));
+          ovAct.appendChild(dlBtn2());
+        }
+      }
+      function dispatch(ev) {
+        if (my !== seq) return; // 预览已切换 / 关闭：整个会话作废
+        ev.sid = sid;
+        var prev = ps.state;
+        ps = psReduce(ps, ev);
+        if (ps.state !== prev) { stateSince = performance.now(); lastLvl = ''; }
+        paint();
+        if (ps.fx === 'recover') recover();
+      }
+      /** 受控重建媒体管线：同一个 <video> 元素，同一个会话；保留目标时间（连续拖动时是最后一次拖动的位置）；第 2 次起改用不经 SW 的直连地址 */
+      function recover() {
+        var t = resumeTime(tracker, vd.currentTime), resume = ps.want || !vd.paused;
+        md.recovers++; mt.recovers = (mt.recovers || 0) + 1;
+        pend = { t: t, resume: resume };
+        try { vd.pause(); } catch (e) {}
+        vd.src = ps.recoveries >= 2 ? fileURL(it.id) : mediaURL(it.id, sid);
+        vd.load();
+      }
+      /** 立即进入播放流程：在用户手势有效期内同步调用 play()；Promise 的两种结局都被处理 */
+      function playNow() {
+        dispatch({ t: 'play-requested' });
+        mt.playCalls++;
+        var tp = performance.now(), p;
+        try { p = vd.play(); } catch (e) { mt.playRes = (e && e.name) || 'Error'; dispatch({ t: 'play-rejected', name: mt.playRes }); return; }
+        if (p && p.then) p.then(function () { mt.playRes = 'ok'; md.playRes.push('ok'); mark('play-ok'); }, function (e) {
+          var n = (e && e.name) || 'Error'; mt.playRes = n; md.playRes.push(n); // NotAllowedError（自动播放被拒）与 AbortError / NotSupportedError（加载 / 编码问题）分开处理
+          dispatch({ t: 'play-rejected', name: n });
+        });
+      }
+      function noPicture() {
+        if (ps.state === 'unsupported' || my !== seq) return;
+        if (info && info.err === '没有视频轨') return; // 本来就是纯音频
+        var v = info && info.video;
+        dispatch({ t: 'unsupported-video', msg: v ? unsupportedHelp(v) : '此视频的画面轨道无法被当前浏览器解码，只能听到声音（常见于 HEVC / H.265）。可下载原文件，用支持的播放器观看。Gitpan 不会也无法在服务端转码。', audioOk: true });
+      }
+      var wd = setInterval(function () { // 看门狗：加载 / 缓冲 / 跳转停留过久 → 先提示“比平时慢”，再转为带重试按钮的错误，不会无限转圈
+        var lvl = psStallLevel(ps.state, performance.now() - stateSince);
+        if (lvl && lvl !== lastLvl) { lastLvl = lvl; dispatch({ t: 'stall', level: lvl, msg: ps.state === 'loading-metadata' ? '读取视频信息超时：文件可能很大或元数据在文件末尾，网络较慢。可以重试，或下载原文件。' : '长时间没有收到视频数据，请检查网络后重试。' }); if (lvl === 'hard') { try { vd.pause(); } catch (e) {} } }
+      }, 500);
+      cleans.push(function () { clearInterval(wd); });
+      on(vd, 'loadstart', function () { mark('loadstart'); });
       on(vd, 'loadedmetadata', function () {
+        mark('loadedmetadata'); md.init.push(Math.round(performance.now() - t0));
+        if (pend) { var pp = pend; pend = null; try { if (pp.t > 0) vd.currentTime = pp.t; } catch (e) {} if (pp.resume) playNow(); }
+        dispatch({ t: 'metadata' });
+      });
+      on(vd, 'loadeddata', function () {
+        mark('loadeddata'); relHold();
+        if (!firstFrame) { firstFrame = true; md.first.push(Math.round(performance.now() - t0)); }
+        dispatch({ t: 'loadeddata' });
+      });
+      on(vd, 'canplay', function () { mark('canplay'); dispatch({ t: 'canplay', playingNow: !vd.paused && vd.readyState >= 3 }); if (seekAt && vd.readyState >= 3 && vd.paused) { md.seek.push(Math.round(performance.now() - seekAt)); seekAt = 0; } });
+      on(vd, 'play', function () { if (!played) played = performance.now(); });
+      on(vd, 'playing', function () {
+        mark('playing');
+        if (played > 0) { md.play.push(Math.round(performance.now() - played)); played = -1; }
+        if (seekAt) { md.seek.push(Math.round(performance.now() - seekAt)); seekAt = 0; }
+        dispatch({ t: 'playing' });
+        if (!picChk) picChk = setTimeout(function () { if (my === seq && noPictureAfterPlay(vd)) noPicture(); }, 1200); // 有声音但没有画面：视频轨没有被解码（HEVC 等）
+      });
+      on(vd, 'waiting', function () { md.waits++; mt.waits++; dispatch({ t: 'waiting' }); });
+      on(vd, 'pause', function () { dispatch({ t: 'pause' }); });
+      on(vd, 'ended', function () { dispatch({ t: 'ended' }); });
+      on(vd, 'seeking', function () {
+        seekAt = performance.now();
+        var g = tracker.start(vd.currentTime);
+        dispatch({ t: 'seeking', time: vd.currentTime });
+        swPost({ t: 'seek', k: key, time: vd.currentTime, sid: sid, gen: g }); // 提前告诉 SW：放弃旧位置的预读，必要时预取目标关键帧；带代数，过期提示会被忽略
+      });
+      on(vd, 'seeked', function () { var g = tracker.gen; dispatch({ t: 'seeked', gen: g, playingNow: !vd.paused && vd.readyState >= 3 }); tracker.done(g); });
+      on(vd, 'error', function () {
+        if (my !== seq) return;
+        var e = vd.error, code = e ? e.code : 0;
+        md.errs.push(code + ':' + String((e && e.message) || '').slice(0, 60)); mt.err = code;
+        dispatch({ t: 'error', code: code, codecBad: !!(verdict && verdict.state === 'unsupported'), msg: verdict && verdict.state === 'unsupported' ? verdict.detail : '' });
+        if (!analyzing) analyze(); // 不支持的编码常常在 loadedmetadata 之前就报错：马上解析 moov，把“无法播放”换成具体的编码说明（HEVC / 10-bit / HDR …）
+      });
+      peek(function (u) { if (!vd.currentTime && vd.readyState < 2) vd.poster = u; });
+      dispatch({ t: 'open', autoplay: autoplay });
+      vd.src = mediaURL(it.id, sid); wrap.appendChild(vd); wrap.appendChild(ov); requestAnimationFrame(ready);
+      cleans.push(function () { clearTimeout(picChk); releaseMedia(vd, key, sid); });
+      if (autoplay) playNow(); // 点击预览 → 立即进入播放流程（此时用户手势仍然有效）
+      // 容器分析（布局 / 编码 / 关键帧索引）与编码兼容性评估：元数据就绪后进行一次，结果缓存
+      var aac = new AbortController(), chip = null, frames = null, analyzing = false;
+      cleans.push(function () { aac.abort(); });
+      function analyze() { // 只做一次：元数据就绪后（空闲时），或者 <video> 在元数据之前就出错时（立刻，用来给出具体的编码说明）
+        if (analyzing) return; analyzing = true;
         var go = function () {
           if (my !== seq || aac.signal.aborted) return;
           analyzeVideo(it, aac.signal).then(function (r) {
             if (!r || my !== seq) return;
+            info = r; paint();
             var inf = videoInfo(it, r);
             chip = el('div', { class: 'pvi' }, el('span', { text: inf.text }), inf.advice ? el('small', { text: inf.advice }) : null);
             body.appendChild(chip);
-            if (r.codec && /^avc1\./.test(r.codec) && navigator.mediaCapabilities) {
-              navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: 'video/mp4; codecs="' + r.codec + '"', width: Math.round(r.w) || 1280, height: Math.round(r.h) || 720, bitrate: 2e6, framerate: r.fps || 30 } })
-                .then(function (c) { if (!c.supported && chip) chip.appendChild(el('small', { text: '当前浏览器可能无法解码此编码' })); }).catch(function () {});
+            if (r.video) {
+              var mc = navigator.mediaCapabilities;
+              assessVideo(r.video, { canPlayType: function (t) { return vd.canPlayType(t); }, decodingInfo: mc && mc.decodingInfo ? function (c) { return mc.decodingInfo(c); } : null }, r.fps).then(function (v) {
+                if (my !== seq) return;
+                verdict = v; mt.verdict = v.state + '/' + v.how;
+                if (v.state === 'unsupported') {
+                  if (chip) chip.appendChild(el('small', { text: '当前浏览器无法解码此视频轨' }));
+                  dispatch({ t: 'unsupported-video', msg: v.detail, audioOk: !!r.audio });
+                } else if (v.state === 'maybe' && chip) chip.appendChild(el('small', { text: '浏览器对此编码的支持不确定' }));
+              }).catch(function () {});
             }
           }).catch(function () {});
         };
-        if (window.requestIdleCallback) requestIdleCallback(go, { timeout: 3000 }); else setTimeout(go, 800);
-      }, { once: true });
+        go();
+      }
+      on(vd, 'loadedmetadata', function () { if (window.requestIdleCallback) requestIdleCallback(analyze, { timeout: 1500 }); else setTimeout(analyze, 400); }, { once: true });
       // 预览帧（10% / 50% / 90%）：只在用户点击后才生成
       var fbox = el('div', { class: 'pvf' });
-      var fbtn = el('button', { class: 'btn', text: '预览帧', title: '生成 10% / 50% / 90% 位置的预览帧，点击可跳转' });
+      var fbtn = el('button', { class: 'btn', text: '预览帧', title: '生成 10% / 50% / 90% 位置的帧，点击可跳转' });
       fbtn.onclick = function () {
         fbtn.disabled = true; fbtn.textContent = '生成中…';
         frames = videoFrames(it, function (k, frac, blob) {
@@ -4500,10 +5419,23 @@ function openPreview(item) {
       peek(function (u) { cov.innerHTML = ''; cov.classList.add('th'); cov.appendChild(el('img', { src: u, alt: '' })); }); // 缓存里有内嵌封面就显示
       var ad = el('audio', { controls: true, preload: 'metadata', style: 'width:min(420px,86%);margin-top:14px' });
       cleans.push(rememberVolume(ad));
-      on(ad, 'error', function () { if (my !== seq) return; if (ad.src.indexOf('&mt=') > 0) { ad.src = url; ad.load(); } else fail('浏览器无法播放此音频格式，请下载后收听'); });
-      on(ad, 'seeking', function () { swPost({ t: 'seek', k: key, time: ad.currentTime }); });
-      ad.src = mediaURL(it.id); wrap.appendChild(ad); requestAnimationFrame(ready);
-      cleans.push(function () { releaseMedia(ad, key); });
+      var asid = uid(), arec = 0, atrk = seekTracker(), apend = null;
+      on(ad, 'loadedmetadata', function () { if (apend) { var q = apend; apend = null; try { if (q.t > 0) ad.currentTime = q.t; } catch (e) {} if (q.resume) { var pr = ad.play(); if (pr && pr.catch) pr.catch(function () {}); } } });
+      on(ad, 'error', function () {
+        if (my !== seq) return;
+        var c = ad.error && ad.error.code;
+        if (c === 1) return; // 用户中止
+        GPM.media.errs = GPM.media.errs || []; GPM.media.errs.push('audio ' + c);
+        if (c !== 4 && arec < 2) { // 受控恢复（最多 2 次，保留目标时间；第 2 次改用不经 SW 的直连地址），不再无条件重置播放器
+          arec++; apend = { t: resumeTime(atrk, ad.currentTime), resume: !ad.paused };
+          try { ad.pause(); } catch (e) {}
+          ad.src = arec >= 2 ? url : mediaURL(it.id, asid); ad.load();
+        } else fail(c === 4 ? '浏览器无法播放此音频格式，请下载后收听' : '音频加载失败（网络问题），请稍后重试或下载后收听');
+      });
+      on(ad, 'seeking', function () { var g = atrk.start(ad.currentTime); swPost({ t: 'seek', k: key, time: ad.currentTime, sid: asid, gen: g }); });
+      on(ad, 'seeked', function () { atrk.done(atrk.gen); });
+      ad.src = mediaURL(it.id, asid); wrap.appendChild(ad); requestAnimationFrame(ready);
+      cleans.push(function () { releaseMedia(ad, key, asid); });
     } else if (typ === 'pdf') {
       wrap.appendChild(el('iframe', { src: url, title: it.n })); requestAnimationFrame(ready);
     } else if (typ === 'office') {
@@ -4537,6 +5469,12 @@ function openPreview(item) {
   show(idx);
 }
 /** 设置页“性能诊断”：汇总本机缩略图 / 播放器 / Service Worker / Worker 的统计（只有实际发生过的操作才有数据） */
+/** 浏览器层：/api/file 请求里有多少经过了 Service Worker（workerStart > 0）——用来回答“Worker 读了很多、SW 却是 0”是口径不同还是绕过了 SW */
+function resStats() {
+  var o = { n: 0, sw: 0, bytes: 0 };
+  try { performance.getEntriesByType('resource').forEach(function (e) { if (e.name.indexOf('/api/file') < 0 && e.name.indexOf('/api/s/file') < 0) return; o.n++; if (e.workerStart > 0) o.sw++; o.bytes += e.encodedBodySize || 0; }); } catch (e) {}
+  return o;
+}
 async function gpDiag() {
   var G = GPM.thumb, M = GPM.media, L = [];
   var avg = function (a) { return a && a.length ? Math.round(a.reduce(function (x, y) { return x + y; }, 0) / a.length) : null; };
@@ -4546,10 +5484,30 @@ async function gpDiag() {
   L.push('【缩略图】生成 ' + G.jobs + ' 张，平均 ' + (G.jobs ? Math.round(G.genMs / G.jobs) : '-') + ' ms；解码平均 ' + (G.decodeN ? Math.round(G.decodeMs / G.decodeN) : '-') + ' ms；缓存命中 ' + G.hit + ' · 32px 预览命中 ' + G.tinyHit + ' · 未命中 ' + G.miss + ' · 无缩略图 ' + G.perm + ' · 失败 ' + G.fail + '；下载 ' + (G.netBytes / 1048576).toFixed(1) + ' MB');
   Object.keys(G.byKind).forEach(function (k) { L.push('    ' + k + '：' + G.byKind[k].n + ' 张，平均 ' + Math.round(G.byKind[k].ms / G.byKind[k].n) + ' ms'); });
   L.push('【缩略图缓存】' + us.count + ' 条 · ' + (us.bytes / 1048576).toFixed(1) + ' / ' + (THUMB_CAP / 1048576) + ' MB');
-  L.push('【播放器】初始化(元数据) ' + (avg(M.init) == null ? '-' : avg(M.init) + ' ms') + ' · 首帧 ' + (avg(M.first) == null ? '-' : avg(M.first) + ' ms') + ' · 点击播放→开始 ' + (avg(M.play) == null ? '-' : avg(M.play) + ' ms') + ' · 拖动→恢复 ' + (avg(M.seek) == null ? '-' : avg(M.seek) + ' ms（' + M.seek.length + ' 次）'));
-  if (sw) L.push('【Service Worker】分段下载 ' + sw.st.seg + ' 个（' + (sw.st.segBytes / 1048576).toFixed(1) + ' MB）· 内存命中率 ' + (sw.hitRate * 100).toFixed(0) + '% · 放弃的预读 ' + sw.st.aborted + ' · 拖动 ' + sw.st.seeks + ' · 淘汰 ' + sw.st.evict + ' · 缓存 ' + (sw.bytes / 1048576).toFixed(1) + '/' + (sw.cap / 1048576) + ' MB · 当前并发 ' + sw.conc + ' · 分段均速 ' + sw.kbps + ' KB/s · Worker 命中 ' + sw.st.workerHit + '/' + (sw.st.workerHit + sw.st.workerMiss));
-  else L.push('【Service Worker】未接管本页面（刷新一次后生效）');
-  if (ws) L.push('【Worker 实例】GitHub API 请求 ' + ws.api + '（其中读分片 ' + ws.up + '）· 上游读取 ' + (ws.upBytes / 1048576).toFixed(1) + ' MB · 块缓存命中率 ' + (ws.l1HitRate * 100).toFixed(0) + '% · 合并请求 ' + ws.l1Join + ' · 取消 ' + ws.aborted + ' · 缓存 ' + (ws.l1Bytes / 1048576).toFixed(1) + '/' + (ws.l1Max / 1048576) + ' MB · Cache API ' + (ws.l2Enabled ? '可用（命中 ' + ws.l2Hit + '）' : '不可用（workers.dev 域名下为正常现象）') + ' · 上游 Range ' + ws.upRange + ' 次 / 回退整片 ' + ws.upFull + ' 次（仅统计当前 Worker 实例，不同实例各自计数）');
+  var rs = resStats(), kb = function (n) { return (n / 1048576).toFixed(1) + ' MB'; };
+  L.push('【播放器】初始化(元数据) ' + (avg(M.init) == null ? '-' : avg(M.init) + ' ms') + ' · 首帧 ' + (avg(M.first) == null ? '-' : avg(M.first) + ' ms') + ' · 点击播放→开始 ' + (avg(M.play) == null ? '-' : avg(M.play) + ' ms') + ' · 拖动→恢复 ' + (avg(M.seek) == null ? '-' : avg(M.seek) + ' ms（' + M.seek.length + ' 次）') +
+    ' · 等待(waiting) ' + (M.waits || 0) + ' 次 · 受控恢复 ' + (M.recovers || 0) + ' 次 · play() 结果 ' + ((M.playRes || []).slice(-5).join(',') || '-') + ' · 媒体错误 ' + ((M.errs || []).slice(-5).join(',') || '无') + ' · 本页由 SW 控制：' + (swCtl() ? '是' : '否'));
+  (M.sessions || []).slice(-3).forEach(function (m) {
+    L.push('    会话 ' + m.sid.slice(0, 6) + ' ' + m.name + ' · 状态 ' + m.state + ' · 事件(ms) ' + Object.keys(m.ev).map(function (k) { return k + ':' + m.ev[k]; }).join(' ') + ' · play()×' + m.playCalls + '=' + (m.playRes || '-') + (m.verdict ? ' · 编码判定 ' + m.verdict : ''));
+  });
+  L.push('【页面请求】/api/file 资源 ' + rs.n + ' 个（经 Service Worker ' + rs.sw + ' 个 · 未经 SW ' + (rs.n - rs.sw) + ' 个）· 页面收到 ' + kb(rs.bytes) + '（缩略图的 <video> 直链读取属于“未经 SW”）');
+  if (sw) {
+    var swSt = sw.st, fbk = Object.keys(sw.fb || {}).map(function (k) { return k + '×' + sw.fb[k]; }).join(' '), byk = Object.keys(sw.byp || {}).map(function (k) { return k + '×' + sw.byp[k]; }).join(' ');
+    L.push('【Service Worker v' + (sw.v || 2) + '】已运行 ' + Math.round((sw.up || 0) / 1000) + ' 秒（浏览器回收 SW 后计数会清零）· 播放器请求 ' + swSt.req + ' · 分段下载 ' + swSt.seg + ' 个（' + kb(swSt.segBytes) + '）· 内存命中率 ' + (sw.hitRate * 100).toFixed(0) + '% · 预读命中 ' + (swSt.pfHit || 0) + '/' + swSt.prefetch + ' · 放弃的预读 ' + swSt.aborted + '（被抢占 ' + (swSt.preempted || 0) + '）· 拖动 ' + swSt.seeks + '（提示 ' + swSt.hint + '，过期 ' + (swSt.hintStale || 0) + '）· 淘汰 ' + swSt.evict + ' · 缓存 ' + kb(sw.bytes) + '/' + (sw.cap / 1048576) + ' MB');
+    L.push('    并发 ' + sw.conc + '（运行 ' + sw.running + '，其中预读 ' + (sw.lowRunning || 0) + '，排队 ' + sw.queued + '）· 分段均速 ' + sw.kbps + ' KB/s · 首字节 ' + sw.ttfbMs + ' ms · 重试 ' + swSt.retry + ' · 网络层错误(含 HTTP2 协议错误) ' + (swSt.netErrors || 0) + ' · 失败 ' + swSt.errors + ' · 浏览器取消 ' + (swSt.cancelReq || 0) + ' · 兜底直连 ' + (swSt.fallback || 0) + (fbk ? '（' + fbk + '）' : '') + ' · 未拦截 ' + (swSt.bypass || 0) + (byk ? '（' + byk + '）' : '') + ' · Worker 命中 ' + swSt.workerHit + '/' + (swSt.workerHit + swSt.workerMiss));
+    (sw.active || []).slice(0, 4).forEach(function (a) { L.push('    活动任务 文件 ' + a.f + ' 段 ' + a.i + ' ' + a.s + ' 优先级 ' + a.p + ' 等待者 ' + a.r); });
+  } else L.push('【Service Worker】未接管本页面（刷新一次后生效）· 此时播放器请求不经过 SW 分段缓存，分段下载为 0 属于预期');
+  if (ws) {
+    var b = ws.bytes || { upstreamReceivedBytes: ws.upBytes, usefulBytes: 0, discardedBytes: 0, downstreamBytes: 0 };
+    var rsn = Object.keys(ws.reasons || {}).map(function (k) { return k + '×' + ws.reasons[k]; }).join(' ');
+    L.push('【Worker 实例 v' + (ws.version || '?') + '】GitHub API 请求 ' + ws.api + '（读分片 ' + ws.up + '，重试 ' + (ws.upRetry || 0) + '，错误 ' + (ws.upErr || 0) + '）· 上游接收 ' + kb(b.upstreamReceivedBytes) + '（有用 ' + kb(b.usefulBytes) + ' · 丢弃 ' + kb(b.discardedBytes) + '）· 下发给浏览器 ' + kb(b.downstreamBytes) + ' · 上游 Range 成功 ' + ws.upRange + ' 次 / 回退整片 ' + ws.upFull + ' 次' + (rsn ? '（原因：' + rsn + '）' : '') + ' · raw 通道请求 ' + (ws.upRaw || 0));
+    L.push('    块缓存命中率 ' + (ws.l1HitRate * 100).toFixed(0) + '% · 合并请求 ' + ws.l1Join + ' · 取消 ' + ws.aborted + ' · 缓存 ' + kb(ws.l1Bytes) + '/' + (ws.l1Max / 1048576) + ' MB · Cache API ' + (ws.l2Enabled ? '可用（命中 ' + ws.l2Hit + '）' : '不可用（workers.dev 域名下为正常现象）') + ' · 文件请求 ' + (ws.reqTotal || 0) + '（缓存路径 ' + ws.reqCached + ' / 流式 ' + ws.reqStream + ' / 开放 Range 截断 ' + (ws.reqClamped || 0) + '）· 响应头前失败 ' + (ws.preflightFail || 0) + ' · 响应头后失败(流中断) ' + (ws.streamFail || 0) + ' · 客户端取消 ' + (ws.streamCancel || 0) + ' · 旧索引补全 ' + (ws.legacyProbe || 0) + '（仅统计当前 Worker 实例，不同实例各自计数）');
+    var wtr = (ws.traces || []).slice(-4);
+    wtr.forEach(function (t) { L.push('    Worker 请求 ' + t.rid + ' ' + t.rg + ' → ' + t.st + ' ' + t.ms + 'ms ' + (t.cache || '') + (t.fb ? ' 回退:' + t.fb : '') + (t.err ? ' 错误:' + t.err : '') + ' 接收/有用/丢弃/下发 ' + t.recv + '/' + t.useful + '/' + t.discarded + '/' + t.down); });
+  }
+  if (sw && sw.traces && sw.traces.length) sw.traces.slice(-3).forEach(function (t) { L.push('    SW 分段 ' + t.rid + ' ' + t.rg + ' → ' + t.st + ' ' + t.ms + 'ms ' + (t.cache || '') + (t.err ? ' 错误:' + t.err : '')); });
+  if (PG.reqs.length) PG.reqs.slice(-3).forEach(function (t) { L.push('    页面读取 ' + t.rid + ' ' + t.rg + ' → ' + t.st + ' ' + t.ms + 'ms' + (t.err ? ' 错误:' + t.err : '')); });
+  L.push('（requestId：页面 pg*、SW sw*、Worker 日志里的 rid 相同；在 Cloudflare 日志里搜索它即可关联同一次请求。日志不含 Token / Cookie。）');
   return L.join('\n');
 }
 /* ================= 设置 ================= */
