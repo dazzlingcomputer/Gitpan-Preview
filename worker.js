@@ -2813,13 +2813,13 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
 <div id="topbar"></div>
 <div id="app"></div>
 <div id="toasts"></div>
-<div id="version">版本0.1.2b</div>
+<div id="version">版本0.1.3b</div>
 <script>
 (function () {
 'use strict';
 /* ================= 基础工具 ================= */
 var CHUNK = 20 * 1024 * 1024;
-var VER = '0.1.2b';
+var VER = '0.1.3b';
 var $ = function (s, r) { return (r || document).querySelector(s); };
 function ls(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {} return null; }
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
