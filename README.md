@@ -1,7 +1,7 @@
 # Gitpan
 
 
-> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.3b**（视频播放稳定性与媒体兼容性专项）
+> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.4b**（自定义媒体播放器：MSE + WebCodecs 混合引擎）
 
 
 ## 功能
@@ -301,7 +301,7 @@ npx wrangler deploy
 
 ```
 gitpan/
-├── worker.js          完整的 Worker（后端 API + 前端页面 + Service Worker 脚本，单文件，可直接粘贴到控制台）
+├── worker.js          完整的 Worker（0.1.4b 由 scripts/build-worker.mjs 生成）（后端 API + 前端页面 + Service Worker 脚本，单文件，可直接粘贴到控制台）
 ├── wrangler.toml      wrangler 配置
 ├── package.json
 ├── tests/             自动化测试：npm test（Node 单元 / 集成测试无需额外依赖；真实浏览器测试需要 playwright-core）
@@ -342,6 +342,21 @@ gitpan/
 
 
 ## 更新日志
+
+### 0.1.4b
+
+**自定义媒体播放器架构重写：MSE + WebCodecs 混合引擎**
+
+* **完全自定义的播放器界面**：不再使用 `<video controls>`。播放 / 暂停、进度条（缓冲区间、拖动预览）、音量 / 静音、倍速、全屏、加载 / 缓冲 / 跳转 / 错误 / 不支持提示、重试、键盘快捷键、触控（双击快进 / 快退）、关闭 / 重新打开。`localStorage.gp_player = 'legacy'` 可退回 0.1.3b 的原生播放器
+* **统一 Media Loader**：所有后端只通过它读取文件——1MB 块缓存（严格上限）、请求合并、优先级（元数据 > 当前位置 > Seek 目标 > 即将播放 > 预读 > 远距离 > 缩略图，播放可抢占预读）、AbortController、有限重试、校验 206 的 Content-Range / Content-Length / 实际字节数、四个字节口径、跨层 requestId / 会话 / seek 代数
+* **MP4 Demuxer**：自己解析 ftyp / moov / stbl（stts、ctts、stsc、stsz、stco、co64、stss、elst），moov 在头 / 尾均可（只读盒子头，不下载整个文件），不完整文件给出具体提示
+* **MSE 后端（默认）**：普通 MP4 经 Demuxer 重新封装成 fMP4（init + moof/mdat）再追加；串行 SourceBufferQueue；前后缓冲有界；Seek 从关键帧追加，缓冲内 seek 不重建
+* **WebCodecs 后端（可选）**：独立实现 VideoDecoder / AudioDecoder / Canvas 渲染 / 音频时钟 / A-V 同步；VideoFrame / AudioData 及时 close；队列有界
+* **CodecDetector + MediaEngineManager**：按实际编码配置做能力检测，自动选择后端；HEVC 识别 hvc1 / hev1 / Profile / 位深 / HDR；不支持时明确提示（视频不支持但音频支持时仍可播放音频）。Gitpan 不转码
+* **播放状态机 / 会话**：idle … destroyed 全部状态由事件驱动；每次打开独立的 sessionId / requestGeneration / seekGeneration，旧会话的结果不会修改当前播放器
+* **诊断**：播放器内按 `I` 查看初始化 / 首帧 / 点击到播放 / 缓冲 / Seek 恢复 / 解码失败 / 网络字节口径 / 最近请求追踪
+* **Worker**：新增 `GET /gp-player.js`（播放器脚本，公开、不含密钥）；请求追踪记录页面的 `X-Gp-Session` / `X-Gp-Seek`；其余存储、分享、下载、缩略图逻辑未改动
+* **限制**：仅支持 MP4 / MOV / M4A（moov 在头或尾）；分片 MP4、MKV、WebM、AVI 暂不支持
 
 ### 0.1.3b
 
