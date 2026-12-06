@@ -1,7 +1,7 @@
 # Gitpan
 
 
-> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.1(b1)**
+> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.2b**（音视频 / 缩略图性能优化版）
 
 
 ## 功能
@@ -27,7 +27,8 @@
 | `NAME` | 是 | 存储仓库所属的 GitHub **用户名**（组织仓库则填组织名） | `dazzlingcomputer` |
 | `REPO` | 是 | 存储仓库的**名称**（不含用户名） | `gitpan-storage` |
 | `TOKEN` | 是 | GitHub API Token | `github_pat_xxxxxxxx` |
-| `BRANCH` | 否 | 使用的分支，默认为仓库默认分支 | `main` |
+
+| `MEDIA_CACHE_MB` | 否 | Worker 实例内的音视频块缓存上限（4–64，默认 32，单位 MB） | `32` |
 
 
 > `PASSWORD` 和 `TOKEN` 是敏感信息，请在 Cloudflare 里设置为 **Secret（密钥）**，不要提交到代码仓库。
@@ -140,10 +141,12 @@ npx wrangler deploy
 
 ### 缩略图
 
-* **图片**：缩放为 128×128 的方形缩略图（SVG / GIF 取第一帧）
-* **视频**：取视频的第一帧，缩略图右下角显示视频图标；只会加载到第一帧就停止下载
-* **音频**：读取文件内嵌的封面——`mp3`（ID3v2.2 / 2.3 / 2.4）、`flac`、`m4a`；没有封面或其他格式显示原来的图标
-* 只为进入可视区域的条目生成（同时最多 3 个），生成结果缓存在本设备浏览器中；可在“设置 → 存储 → 缩略图缓存”清除
+* **图片**：居中裁成方形的缩略图（保持宽高比，不拉伸；SVG / GIF 取第一帧）。读取文件头得到真实尺寸 → 超过像素上限（按设备内存：≤2GB 24MP、≤4GB 64MP、其余 144MP）的图片直接放弃，不解码；用 `createImageBitmap` 在**解码阶段缩小**，一次解码同时产出 32px（即时模糊预览）+ 128px（列表）；带 EXIF 旋转的图片会正确摆正；浏览器不支持的选项 / 格式自动降级为 `<img>` + Canvas
+* **分级**：32px 模糊预览在列表打开时一次性批量读取；128px 为列表默认；**256px 高清**只在预览窗口打开图片时，用已经解码的原图生成（不会额外下载）
+* **视频**：`preload=metadata` + 定位到第一帧后取画面，30 秒超时，取完立即释放解码器；先用 `canPlayType` 判断浏览器能否解码，不能的格式直接用默认图标（不发请求）；右下角显示视频图标。预览视频时可点“预览帧”生成 10% / 50% / 90% 位置的帧（不默认生成）
+* **音频**：mp3（ID3v2.2 / 2.3 / 2.4）、flac、m4a（`covr`）。只读取标签 / 元数据区域并**跳读**无关帧，M4A 的 moov 在文件末尾时也只读各层盒子头，封面上限 8MB，坏标签不会报错
+* **调度**：并发由设备内存 / CPU / 网络决定（低内存 1、普通 2–4、高性能最多 6），内存压力或连续失败时自动降低；可视区域优先，向滚动方向预取；离开视口且未开始的任务会被取消；同一文件只有一个任务；视频任务有数量上限，不会占满全部槽位
+* **缓存**：IndexedDB，键 = 文件ID + 文件大小 + 级别 + 算法版本；总量上限 64MB，按最近使用淘汰；读写合并成批；旧版（0.1.x）缓存首次命中时自动迁移。输出为 WebP（质量 0.8；Safari 等不能编码 WebP 的浏览器自动改用 JPEG）；可在“设置 → 存储 → 缩略图缓存”查看用量并清除
 
 ### 下载
 
@@ -154,10 +157,14 @@ npx wrangler deploy
 
 ### 音频 / 视频预览加速
 
-* 打开页面后，浏览器会注册 `/gp-sw.js`（Service Worker）。预览音频 / 视频时，它会把播放器的 Range 请求拆成 4 MB 的分段，**多线程并发下载**并缓存，再按顺序交给播放器，从而减少卡顿、加快起播和拖动进度
-* 线程数可在“设置 → 下载与预览 → 预览缓存线程数”调整（仅本设备，默认自动：电脑 5、手机 3）
+* **延迟初始化**：预览打开时播放器只加载元数据（`preload=metadata`，视频会显示已缓存的封面作为 poster），点击播放后才开始读取媒体数据；切换文件 / 关闭预览会 `pause()` + 清空 `src` + `load()` + 移除监听器 + 释放 blob 地址，并通知 Service Worker 放弃预读
+* **Service Worker 分段缓存**：把播放器的 Range 请求拆成**与 GitHub 20MB 分片对齐**的 1 / 2 / 4MB 分段（一个分段不会跨两个 GitHub 分片），多线程并发下载并缓存在内存中。参数由设备决定：低内存手机 1MB·2 线程·16MB；普通手机 2MB·3·32MB；普通电脑 2MB·4·48MB；高性能电脑 4MB·6·64MB；省流量 / 慢网络降低并发；“设置 → 预览缓存线程数”可手动覆盖线程数
+* **拖动进度条**：所有分段请求走优先级队列（播放器正在等的 > 向前预读 > 顺序预取）；位置不连续（拖动）时，立刻放弃旧位置上没人等待的预读（排队中的移除、下载中的 `abort`）；同一分段并发请求合并；缓存按播放位置淘汰（已关闭的文件优先，其次是远离播放位置的分段），MP4 头 / 尾元数据分段受保护。MP4 / MOV 预览时会解析 moov 得到**关键帧索引**（时间 + 真实文件字节偏移），拖动时据此提前预取目标关键帧所在分段
+* **Fast Start 提示**：moov 在文件末尾且文件 > 50MB 时，预览顶部会提示可用 `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4` 重排（不重新编码、不改变画质；Gitpan 不会自动转换任何文件）
+* **Worker 端块缓存**：Range ≤ 8MB 的请求先查块缓存（L1：Worker 实例内存 256KB 块，LRU，默认 32MB；L2：Cache API，仅自定义域名可用，启动时自动探测），缺失的块合并成**一次带 Range 的 GitHub 请求**（GitHub Contents API 支持 Range）；同一块并发请求只向 GitHub 取一次；响应结束 / 客户端取消时释放，所有等待者离开后未完成的上游请求会被取消
 * Service Worker 不可用（例如非 https 域名、浏览器禁用）时，会自动退回普通播放，功能不受影响
 * 音量与静音状态会自动记住，下次播放音频 / 视频时沿用（仅当前设备）
+* **性能诊断**：“设置 → 存储 → 性能诊断”可查看本次访问的缩略图耗时 / 命中率、播放器首帧 / 拖动恢复耗时、Service Worker 与 Worker 的缓存命中率和上游读取量
 
 ### 文件列表排序
 
@@ -270,8 +277,8 @@ npx wrangler deploy
   - 分享提取码和 Office 临时链接的签名都依赖 `PASSWORD`，请勿使用弱密码
 - 上传文件夹时，空文件夹不会被创建（浏览器不提供空目录信息）；拖拽上传可保留目录结构
 - Office 预览依赖微软在线服务，其可用性和文件大小限制由微软决定
-- **缩略图在浏览器端生成**（Cloudflare Workers 不能缩放图片）：首次看到某张图片 / 某个视频时需要下载一部分内容，生成后缓存在本设备的浏览器中（IndexedDB），不同设备之间不互通；通过网页上传的图片 / 视频 / 音频会直接用本地文件生成缩略图，无需再次下载；25 MB 以上的图片不生成缩略图
-- **音频 / 视频多线程缓存**会把一次播放拆成多个 4 MB 的分段请求，请求数量会比普通播放多，请留意 Workers 的请求额度和 GitHub 接口限流；缓存只保存在 Service Worker 的内存中（最多约 96 MB），关闭页面后释放
+- **缩略图在浏览器端生成**（Cloudflare Workers 不能缩放图片）：首次看到某张图片 / 某个视频时需要下载一部分内容，生成后缓存在本设备的浏览器中（IndexedDB，上限 64MB），不同设备之间不互通；通过网页上传的图片 / 视频 / 音频会直接用本地文件生成，不再下载
+- **音频 / 视频多线程缓存**会把一次播放拆成多个 1–4MB 的分段请求（按设备自动选择），请求数量会比普通播放多：每个分段 = 1 次 Worker 请求 + 约 1 次 GitHub 请求。免费版 Workers 每天 10 万次请求，按 2MB 分段计，1 小时 5Mbps 的视频约 1100 次；请留意 Workers 额度和 GitHub 接口限流（5000 次 / 小时）。SW 缓存只保存在内存中（按设备 16–64MB），关闭预览后压缩到 25% 以下，关闭页面后释放。Worker 块缓存只在同一个 Worker 实例内共享，**不保证命中**
 - **音量记忆**保存在当前浏览器的 localStorage 中（含静音状态），不同设备之间不互通；iOS 等不允许网页设置音量的系统不受此功能影响
 
 
@@ -283,6 +290,8 @@ gitpan/
 ├── worker.js          完整的 Worker（后端 API + 前端页面 + Service Worker 脚本，单文件，可直接粘贴到控制台）
 ├── wrangler.toml      wrangler 配置
 ├── package.json
+├── PERFORMANCE.md     0.2.0 性能优化说明、测试报告与前后对比
+├── tests/             自动化测试（Node，无需额外依赖）：npm test
 ├── .dev.vars.example  本地开发环境变量示例
 ├── UPDATE.md          版本更新说明
 └── README.md
@@ -301,7 +310,7 @@ gitpan/
 **需登录的接口**
 
 
-`GET /api/list` · `GET /api/search` · `POST /api/mkdir` · `POST /api/rename` · `POST /api/move` · `POST /api/copy` · `POST /api/delete`（同步清理受影响的分享） · `POST /api/upload/dirs` · `PUT /api/upload/blob` · `POST /api/upload/finish` · `GET /api/file` · `GET /api/zip` · `GET|PUT /api/config`（PUT 为部分更新，可带 `title` / `name` / `thumbs` / `split` 中的任意字段） · `PUT|DELETE /api/logo`（网站图标）
+`GET /api/list` · `GET /api/search` · `POST /api/mkdir` · `POST /api/rename` · `POST /api/move` · `POST /api/copy` · `POST /api/delete`（同步清理受影响的分享） · `POST /api/upload/dirs` · `PUT /api/upload/blob` · `POST /api/upload/finish` · `GET /api/file` · `GET /api/media-stats`（媒体缓存统计） · `GET /api/zip` · `GET|PUT /api/config`（PUT 为部分更新，可带 `title` / `name` / `thumbs` / `split` 中的任意字段） · `PUT|DELETE /api/logo`（网站图标）
 
 
 分享与预览：`POST /api/share/create` · `GET /api/share/list` · `POST /api/share/delete` · `POST /api/share/check`（删除前检测所选内容是否处于分享中） · `GET /api/office-url`
@@ -318,6 +327,22 @@ gitpan/
 
 ## 更新日志
 
+
+### 0.1.2b
+
+**性能**
+- Worker：读取分片时把 Range 转发给 GitHub（原先每个请求都从 20MB 分片起点读流并丢弃，读 100MB 视频会向 GitHub 读取 300–550MB）；新增 256KB 块缓存（L1 内存 + 可探测的 L2 Cache API）、并发请求合并、取消、LRU
+- Service Worker 重写：分段与 GitHub 分片对齐（1/2/4MB，按设备）、优先级队列、拖动时放弃旧位置预读、按播放位置淘汰、AbortController、网络自适应并发
+- 播放器：`preload=metadata` 延迟初始化；切换 / 关闭预览完整释放资源；MP4 布局检测（Fast Start 提示）与关键帧索引
+- 缩略图：解码阶段缩放（`createImageBitmap`）、EXIF 方向、像素上限、32 / 128 / 256 分级、IndexedDB v2（版本化键、LRU 64MB、批量读写、旧缓存迁移）、动态调度器（设备自适应并发 / 可视优先 / 取消 / 去重 / 看门狗）
+- 音频封面：只读标签区域并跳读无关帧；M4A 逐层读盒子头；ID3 同步安全 / 帧标志 / 扩展头；坏标签容错
+
+**新增**
+- `GET /api/media-stats`（需登录）、设置页“性能诊断”、环境变量 `MEDIA_CACHE_MB`（可选）
+- `tests/`：模拟 GitHub 的 Worker 对比测试、Service Worker 集成测试、解析器真实文件测试、调度器测试
+
+**兼容性**
+- 存储结构、索引、分享、登录、上传 / 下载 / ZIP 均未改动；旧版缩略图缓存自动迁移
 
 ### 0.1.1(b1)
 
@@ -352,9 +377,6 @@ gitpan/
 - 删除时在同一次提交内同步清理“我的分享”中的对应记录（多项目分享只删除了其中一部分时，仅移除被删除的部分）
 - 新增 `POST /api/share/check` 接口
 
-
-**调整**
-- 版本号更新为 0.1.0
 
 
 ### 0.1.0b

@@ -1,4 +1,4 @@
-name = "gitpan"
+name = "gitpan-preview"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
@@ -11,3 +11,4 @@ workers_dev = true
 #NAME = "你的GitHub用户名"
 #REPO = "gitpan-storage"
 # BRANCH = "main"   # 可选；不填则使用仓库默认分支
+# MEDIA_CACHE_MB = "32"   # 可选：Worker 实例内的音视频块缓存上限（4–64，默认 32；每个 Worker 实例内存上限 128MB）

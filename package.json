@@ -1,11 +1,13 @@
 {
-  "name": "gitpan",
-  "version": "0.1.1-b1",
+  "name": "gitpan-preview",
+  "version": "0.1.2b",
   "private": true,
   "description": "以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "bash tests/run-all.sh",
+    "check": "node tests/check-syntax.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

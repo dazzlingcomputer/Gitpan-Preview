@@ -1,5 +1,5 @@
 /*!
- * Gitpan 0.1.1(b1)
+ * Gitpan 0.1.2b
  * 以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上。
  *
  * 环境变量：
@@ -11,7 +11,7 @@
  *
  * 本文件是完整的单文件 Worker（后端 + 前端页面），可直接粘贴到 Cloudflare 控制台部署。
  */
-const VERSION = '0.1.1(b1)';
+const VERSION = '0.1.2b';
 const CHUNK = 20 * 1024 * 1024; // 分片大小：20MB
 const ROOT = 'root';
 const GH = 'https://api.github.com';
@@ -147,11 +147,11 @@ function ghError(res, data) {
   return new HttpError(502, 'GitHub ' + res.status + '：' + msg);
 }
 const gh = (env, method, p, body) =>
-  fetch(repoUrl(env, p), {
+  (mstat.api++, fetch(repoUrl(env, p), {
     method,
     headers: ghHeaders(env, body ? { 'Content-Type': 'application/json' } : {}),
     body: body ? JSON.stringify(body) : undefined,
-  });
+  }));
 async function ghJson(env, method, p, body) {
   const res = await gh(env, method, p, body);
   const data = await res.json().catch(() => ({}));
@@ -182,6 +182,7 @@ let _repo = null;
 async function getRepoInfo(env) {
   const slug = repoSlug(env);
   if (_repo && _repo.slug === slug && Date.now() - _repo.t < 60000) return _repo;
+  mstat.api++;
   const res = await fetch(GH + '/repos/' + slug, { headers: ghHeaders(env) });
   if (!res.ok) throw await diagnose(env, res);
   const d = await res.json();
@@ -242,6 +243,7 @@ const RAW = { Accept: 'application/vnd.github.raw+json' };
  * 返回 Response，文件确实不存在时返回 null。
  */
 async function fetchFileAt(env, head, path) {
+  mstat.api++;
   const res = await fetch(repoUrl(env, '/contents/' + encodeURI(path) + '?ref=' + head.commit), { headers: ghHeaders(env, RAW) });
   if (res.ok) return res;
   if (res.status !== 404) throw ghError(res, await res.json().catch(() => ({})));
@@ -274,6 +276,14 @@ const emptyIndex = () => ({ v: 1, items: {} });
 async function loadIndex(env, head) {
   const t = await readText(env, head, P_INDEX);
   return t ? JSON.parse(t) : emptyIndex();
+}
+/** 只读场景（文件读取 / 分享访问）使用：同一份索引文本只解析一次。返回的对象不得修改。 */
+let idxMemo = { text: null, obj: null };
+async function loadIndexRO(env, head) {
+  const t = await readText(env, head, P_INDEX);
+  if (!t) return emptyIndex();
+  if (idxMemo.text !== t) idxMemo = { text: t, obj: JSON.parse(t) };
+  return idxMemo.obj;
 }
 const emptyShares = () => ({ v: 1, items: {} });
 async function loadShares(env, head) {
@@ -425,12 +435,41 @@ const body = async (R) => {
 };
 
 /* ============================================================================
- * 文件流式读取 / ZIP
+ * 文件流式读取 / 媒体分块缓存 / ZIP
+ *
+ * 0.1.2b 起，读取文件内容的路径分成两条：
+ *
+ *   1) 小范围 Range（≤ MEDIA.MAX_RANGE，音视频播放器与 Service Worker 的分段请求、封面解析、文本预览）
+ *      → 走“块缓存”：把 20MB 的 GitHub 分片按 256KB 为单位切块，
+ *        L1（Worker 实例内存，LRU，有容量上限）→ L2（Cache API，探测可用才启用）→ GitHub（带 Range 的上游请求）。
+ *        · 同一个块并发请求只会向 GitHub 发起一次（in-flight 合并）；
+ *        · 连续缺失的块合并成一次上游 Range 请求；
+ *        · 正在被响应使用的块被“pin”住，不会被淘汰；响应结束 / 客户端取消时释放；
+ *        · 所有等待者都离开后，尚未完成的上游请求会被 AbortController 取消。
+ *   2) 整个文件 / 大范围（下载、ZIP、Range 超过 8MB）→ 原有的流式转发，不缓冲，不占内存。
+ *      未对齐到分片边界的部分同样改为带 Range 的上游请求，不再“从分片起点读到目标位置再丢弃”。
+ *
+ * 缓存键 = 文件ID + 分片序号 + 块序号。文件 ID 是随机生成且内容不可变的（修改 / 重新上传都会产生新 ID），
+ * 并且在读缓存之前一定先完成“登录 / 分享权限 + 索引中存在该文件”的校验，所以不会向未授权者泄露数据。
  * ========================================================================== */
+const RAW_ACCEPT = 'application/vnd.github.raw+json';
+const MEDIA = {
+  BLK: 256 * 1024, // 块大小（与前端读取封面的窗口对齐）
+  MAX_RANGE: 8 * 1024 * 1024, // 不超过该长度的 Range 才走块缓存
+  SB: 4, // L2 以 4 个块（1MB）为一个单位
+  L2_TTL: 6 * 3600, // L2 条目最长保留 6 小时（Cache API 本身也不保证长期保留）
+  L2_HOST: 'https://cache.gitpan.internal/m/',
+};
+/** 运行统计（仅当前 Worker 实例，重启即清零；GET /api/media-stats 查看） */
+const mstat = {
+  since: Date.now(), api: 0, up: 0, upRange: 0, upFull: 0, upRetry: 0, upBytes: 0,
+  l1Hit: 0, l1Miss: 0, l1Join: 0, l2Hit: 0, l2Miss: 0, l2Put: 0, aborted: 0, evict: 0, reqCached: 0, reqStream: 0,
+};
 async function fetchChunk(env, branch, id, i) {
   for (let a = 0; a < 3; a++) {
+    mstat.api++;
     const res = await fetch(repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch)), {
-      headers: ghHeaders(env, { Accept: 'application/vnd.github.raw+json' }),
+      headers: ghHeaders(env, { Accept: RAW_ACCEPT }),
     });
     if (res.ok) return res;
     if (res.status >= 500 || res.status === 429 || res.status === 404) {
@@ -443,7 +482,7 @@ async function fetchChunk(env, branch, id, i) {
   }
   throw new HttpError(502, '读取分片失败');
 }
-/** 读取分片 i 中 [from, to]（含）范围的数据 */
+/** 顺序读取整个分片 i（ZIP 打包使用；[from,to] 范围外的数据会被丢弃，ZIP 总是读取完整分片） */
 async function* chunkParts(env, branch, e, i, from, to) {
   const res = await fetchChunk(env, branch, e.id, i);
   const reader = res.body.getReader();
@@ -454,6 +493,7 @@ async function* chunkParts(env, branch, e, i, from, to) {
       if (done) break;
       const vs = pos, ve = pos + value.length;
       pos = ve;
+      mstat.upBytes += value.length;
       if (ve <= from) continue;
       if (vs > to) break;
       const a = Math.max(from - vs, 0), b = Math.min(to + 1 - vs, value.length);
@@ -464,7 +504,297 @@ async function* chunkParts(env, branch, e, i, from, to) {
     try { await reader.cancel(); } catch (_) {}
   }
 }
-/** 把文件 [start,end] 字节顺序写入 writable。完整分片直接原生管道转发，几乎不占 CPU。 */
+/**
+ * 读取分片 i 的 [rs, re]（含）字节。GitHub Contents API（raw）支持 Range，会返回 206 + Content-Range。
+ * 如果上游忽略了 Range（返回 200 整个分片），返回 skip = rs，调用方读取时需要先丢弃前 skip 字节。
+ */
+async function fetchChunkRange(env, branch, id, i, rs, re, signal) {
+  const url = repoUrl(env, '/contents/' + chunkPath(id, i) + '?ref=' + encodeURIComponent(branch));
+  for (let a = 0; a < 3; a++) {
+    mstat.api++; mstat.up++;
+    if (a) mstat.upRetry++;
+    const res = await fetch(url, { headers: ghHeaders(env, { Accept: RAW_ACCEPT, Range: 'bytes=' + rs + '-' + re }), signal });
+    if (res.status === 206) {
+      const m = /^bytes (\d+)-(\d+)\//.exec(res.headers.get('Content-Range') || '');
+      if (m && +m[1] === rs) { mstat.upRange++; return { res, skip: 0 }; }
+      await res.body?.cancel();
+      throw new HttpError(502, '上游 Range 响应异常');
+    }
+    if (res.ok) { mstat.upFull++; return { res, skip: rs }; } // 上游忽略 Range：回退为“读取并丢弃前缀”
+    if (res.status >= 500 || res.status === 429 || res.status === 404) {
+      await res.body?.cancel();
+      if (signal && signal.aborted) throw new HttpError(499, '已取消');
+      await sleep(500 * (a + 1));
+      if (res.status === 404 && a === 2) throw new HttpError(404, '文件分片不存在或尚未同步，请稍后重试');
+      continue;
+    }
+    throw ghError(res, await res.json().catch(() => ({})));
+  }
+  throw new HttpError(502, '读取分片失败');
+}
+/** 从上游响应中取出恰好 want 字节（先丢弃 skip 字节），依次回调 onData（可返回 Promise 以实现背压） */
+async function drain(res, skip, want, onData) {
+  const reader = res.body.getReader();
+  let toSkip = skip, got = 0;
+  try {
+    while (got < want) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      let v = value;
+      if (toSkip > 0) {
+        const cut = Math.min(toSkip, v.length);
+        toSkip -= cut;
+        v = v.subarray(cut);
+        if (!v.length) continue;
+      }
+      if (v.length > want - got) v = v.subarray(0, want - got);
+      got += v.length;
+      mstat.upBytes += v.length;
+      await onData(v);
+    }
+  } finally {
+    try { await reader.cancel(); } catch (_) {}
+  }
+  if (got < want) throw new HttpError(502, '上游返回的数据不完整');
+}
+
+/* ---------- L1：Worker 实例内存块缓存 ---------- */
+const l1 = new Map(); // 键 → { buf, pin }；Map 的迭代顺序即 LRU 顺序（最久未使用在前）
+let l1Bytes = 0;
+let l1Max = 32 * 1024 * 1024;
+const flying = new Map(); // 键 → 正在下载的块 { p, resolve, reject, waiters:Set<lease>, run }
+/** 容量上限可用环境变量 MEDIA_CACHE_MB（4–64）调整。注意：每个 Worker 实例内存上限为 128MB。 */
+function l1Config(env) {
+  const n = parseInt(env.MEDIA_CACHE_MB, 10);
+  l1Max = (n >= 4 && n <= 64 ? n : 32) * 1024 * 1024;
+}
+function l1Trim() {
+  if (l1Bytes <= l1Max) return;
+  for (const [k, ent] of l1) {
+    if (l1Bytes <= l1Max) break;
+    if (ent.pin > 0) continue; // 正在被响应使用，不能淘汰
+    l1.delete(k);
+    l1Bytes -= ent.buf.length;
+    mstat.evict++;
+  }
+}
+/** 写入 L1（同一个键只记一次字节数），并把块 pin 给仍在等待它的请求 */
+function l1Put(key, buf, waiters) {
+  let ent = l1.get(key);
+  if (ent) { l1.delete(key); l1.set(key, ent); } // 已存在：只刷新 LRU，不重复计数
+  else { ent = { buf, pin: 0 }; l1.set(key, ent); l1Bytes += buf.length; }
+  for (const lease of waiters) if (!lease.released) { ent.pin++; lease.pinned.push(key); }
+  l1Trim();
+  return ent;
+}
+/** 文件被删除后立即清掉它的 L1 块（仍被 pin 的块在响应结束后由 LRU 自然淘汰） */
+function purgeMedia(ids) {
+  for (const id of ids) {
+    const pre = id + ':';
+    for (const [k, ent] of l1) {
+      if (k.startsWith(pre) && ent.pin === 0) { l1.delete(k); l1Bytes -= ent.buf.length; }
+    }
+  }
+}
+const newLease = () => ({ pinned: [], runs: new Set(), released: false });
+/** 释放租约：解除 pin；没有任何等待者的未完成上游请求会被取消 */
+function leaseRelease(L) {
+  if (L.released) return;
+  L.released = true;
+  for (const k of L.pinned) {
+    const ent = l1.get(k);
+    if (ent && ent.pin > 0) ent.pin--;
+  }
+  L.pinned = [];
+  for (const r of L.runs) {
+    r.refs--;
+    if (r.refs <= 0 && !r.done) { r.ac.abort(); mstat.aborted++; }
+  }
+  L.runs.clear();
+  l1Trim();
+}
+
+/* ---------- L2：Cache API（尽力而为） ---------- */
+let l2p = null;
+/**
+ * Cache API 在 *.workers.dev 域名下是空操作，且只在同一数据中心内共享、不保证保留，
+ * 因此首次使用时做一次写入 + 读取探测，不可用就整体关闭（回退为只有 L1）。
+ */
+function l2Open() {
+  if (!l2p) l2p = (async () => {
+    try {
+      if (typeof caches === 'undefined' || !caches.default) return null;
+      const k = new Request(MEDIA.L2_HOST + 'probe');
+      await caches.default.put(k, new Response('1', { headers: { 'Cache-Control': 'max-age=60' } }));
+      return (await caches.default.match(k)) ? caches.default : null;
+    } catch (_) { return null; }
+  })();
+  return l2p;
+}
+const l2Key = (env, e, ci, sb) => new Request(MEDIA.L2_HOST + encodeURIComponent(repoSlug(env).toLowerCase()) + '/' + e.id + '/' + ci + '/' + sb);
+
+/**
+ * 为“分片 ci 的 [from,to]”规划块：命中 L1 的直接取用，正在下载的加入等待，其余连续缺失的块合成 run 启动一次上游请求。
+ * 返回 [{ j, p }]，p 解析为该块的字节（Uint8Array，只读，不要修改）。
+ */
+function planBlocks(env, ctx, e, ci, from, to, lease) {
+  const BLK = MEDIA.BLK, clen = Math.min(e.k, e.s - ci * e.k);
+  const j0 = Math.floor(from / BLK), j1 = Math.floor(to / BLK);
+  const out = [], runs = [];
+  let run = null;
+  for (let j = j0; j <= j1; j++) {
+    const key = e.id + ':' + ci + ':' + j;
+    const hit = l1.get(key);
+    if (hit) {
+      l1.delete(key); l1.set(key, hit); // 刷新 LRU
+      hit.pin++; lease.pinned.push(key);
+      out.push({ j, p: Promise.resolve(hit.buf) });
+      mstat.l1Hit++; run = null;
+      continue;
+    }
+    const fl = flying.get(key);
+    if (fl) { // 已有请求正在下载这个块：合并
+      fl.waiters.add(lease);
+      if (!lease.runs.has(fl.run)) { lease.runs.add(fl.run); fl.run.refs++; }
+      out.push({ j, p: fl.p });
+      mstat.l1Join++; run = null;
+      continue;
+    }
+    const nf = { waiters: new Set([lease]), run: null, settled: false };
+    nf.p = new Promise((res, rej) => { nf.resolve = res; nf.reject = rej; });
+    nf.p.catch(() => {}); // 没有等待者时不产生 unhandled rejection
+    if (!run || run.bl[run.bl.length - 1].j !== j - 1) {
+      run = { bl: [], refs: 1, ac: new AbortController(), done: false };
+      runs.push(run);
+    }
+    run.bl.push({ j, key, fl: nf });
+    nf.run = run;
+    flying.set(key, nf);
+    out.push({ j, p: nf.p });
+    mstat.l1Miss++;
+  }
+  for (const r of runs) { lease.runs.add(r); loadRun(env, ctx, e, ci, r, clen).catch(() => {}); }
+  return out;
+}
+/** 完成一个块：写入 L1、通知等待者 */
+function settleBlock(b, buf) {
+  const { fl, key } = b;
+  if (fl.settled) return;
+  fl.settled = true;
+  if (flying.get(key) === fl) flying.delete(key);
+  l1Put(key, buf, fl.waiters);
+  fl.resolve(buf);
+}
+function failRun(run, err) {
+  for (const b of run.bl) {
+    const { fl, key } = b;
+    if (fl.settled) continue;
+    fl.settled = true;
+    if (flying.get(key) === fl) flying.delete(key);
+    fl.reject(err);
+  }
+}
+async function loadRun(env, ctx, e, ci, run, clen) {
+  const BLK = MEDIA.BLK, SB = MEDIA.SB, bl = run.bl;
+  const blen = (j) => Math.min(BLK, clen - j * BLK);
+  try {
+    let next = 0;
+    const cache = await l2Open();
+    // 1) L2：只检查 run 开头对齐的 1MB 单位（缓存是顺序写入的，前面未命中，后面基本也不会命中）
+    while (cache && next < bl.length && bl[next].j % SB === 0) {
+      const sb = bl[next].j / SB, n = Math.min(SB, bl.length - next);
+      const want = Math.min(SB * BLK, clen - sb * SB * BLK);
+      let got = 0;
+      for (let q = 0; q < n; q++) got += blen(bl[next + q].j);
+      if (got !== want) break; // 该单位没有完整落在本次缺失范围内
+      let data = null;
+      try {
+        const r = await cache.match(l2Key(env, e, ci, sb));
+        if (r) { const u = new Uint8Array(await r.arrayBuffer()); if (u.length === want) data = u; }
+      } catch (_) {}
+      if (!data) { mstat.l2Miss++; break; }
+      mstat.l2Hit++;
+      for (let q = 0, o = 0; q < n; q++) { const L = blen(bl[next + q].j); settleBlock(bl[next + q], data.slice(o, o + L)); o += L; }
+      next += n;
+    }
+    // 2) 上游：剩余的连续块合并成一次 Range 请求
+    if (next < bl.length) {
+      const branch = await getBranch(env);
+      const rs = bl[next].j * BLK, last = bl[bl.length - 1].j, re = Math.min((last + 1) * BLK, clen) - 1;
+      const { res, skip } = await fetchChunkRange(env, branch, e.id, ci, rs, re, run.ac.signal);
+      let q = next, cur = null, fill = 0;
+      await drain(res, skip, re - rs + 1, (v) => {
+        let o = 0;
+        while (o < v.length) {
+          if (!cur) cur = new Uint8Array(blen(bl[q].j));
+          const n = Math.min(cur.length - fill, v.length - o);
+          cur.set(v.subarray(o, o + n), fill);
+          fill += n; o += n;
+          if (fill === cur.length) { settleBlock(bl[q], cur); q++; cur = null; fill = 0; }
+        }
+      });
+      // 3) 写入 L2：只写完整、对齐的 1MB 单位（写入失败不影响本次响应）
+      if (cache) {
+        for (let s = next; s < bl.length; ) {
+          if (bl[s].j % SB !== 0) { s++; continue; }
+          const sb = bl[s].j / SB, want = Math.min(SB * BLK, clen - sb * SB * BLK);
+          let n = 0, got = 0;
+          while (s + n < bl.length && n < SB && bl[s + n].j === bl[s].j + n) { got += blen(bl[s + n].j); n++; }
+          if (got === want) {
+            const out = new Uint8Array(want);
+            for (let z = 0, o = 0; z < n; z++) {
+              const b = l1.get(bl[s + z].key);
+              if (!b) { got = -1; break; }
+              out.set(b.buf, o); o += b.buf.length;
+            }
+            if (got === want) {
+              mstat.l2Put++;
+              ctx.waitUntil(cache.put(l2Key(env, e, ci, sb), new Response(out, { headers: { 'Cache-Control': 'public, max-age=' + MEDIA.L2_TTL } })).catch(() => {}));
+            }
+          }
+          s += Math.max(n, 1);
+        }
+      }
+    }
+    run.done = true;
+  } catch (err) {
+    run.done = true;
+    failRun(run, err);
+  }
+}
+/** 把 [start,end]（文件内偏移）规划成若干分片内的块读取 */
+function planRange(env, ctx, e, start, end) {
+  l1Config(env);
+  const lease = newLease(), parts = [], k = e.k;
+  let hit0 = mstat.l1Hit, miss0 = mstat.l1Miss, join0 = mstat.l1Join;
+  for (let ci = Math.floor(start / k); ci <= Math.floor(end / k); ci++) {
+    const cs = ci * k, clen = Math.min(k, e.s - cs);
+    const from = Math.max(start - cs, 0), to = Math.min(end - cs, clen - 1);
+    parts.push({ from, to, blocks: planBlocks(env, ctx, e, ci, from, to, lease) });
+  }
+  return { lease, parts, hit: mstat.l1Hit - hit0, join: mstat.l1Join - join0, miss: mstat.l1Miss - miss0 };
+}
+/** 按顺序把块写入响应。写入的是副本：避免运行时在写入后接管（detach）缓存中的 ArrayBuffer。 */
+async function writeRange(plan, writable) {
+  const BLK = MEDIA.BLK;
+  const w = writable.getWriter();
+  try {
+    for (const part of plan.parts) {
+      for (const b of part.blocks) {
+        const buf = await b.p;
+        const bs = b.j * BLK;
+        const a = Math.max(part.from - bs, 0), z = Math.min(part.to + 1 - bs, buf.length);
+        await w.write(buf.slice(a, z));
+      }
+    }
+    await w.close();
+  } catch (err) {
+    try { await w.abort(err); } catch (_) {}
+  } finally {
+    leaseRelease(plan.lease);
+  }
+}
+/** 把文件 [start,end] 字节顺序写入 writable（流式，不缓冲）。完整分片直接原生管道转发，几乎不占 CPU。 */
 async function pipeFile(env, e, start, end, writable) {
   try {
     const branch = await getBranch(env);
@@ -474,18 +804,33 @@ async function pipeFile(env, e, start, end, writable) {
       const from = Math.max(start - cs, 0), to = Math.min(end - cs, len - 1);
       if (from === 0 && to === len - 1) {
         const res = await fetchChunk(env, branch, e.id, i);
+        mstat.upBytes += len;
         await res.body.pipeTo(writable, { preventClose: true });
       } else {
-        const w = writable.getWriter();
-        try {
-          for await (const part of chunkParts(env, branch, e, i, from, to)) await w.write(part);
-        } finally { w.releaseLock(); }
+        // 部分分片：直接向 GitHub 请求 [from,to]，不再从分片起点读起
+        const { res, skip } = await fetchChunkRange(env, branch, e.id, i, from, to);
+        if (skip === 0) {
+          mstat.upBytes += to - from + 1;
+          await res.body.pipeTo(writable, { preventClose: true });
+        } else {
+          const w = writable.getWriter();
+          try { await drain(res, skip, to - from + 1, (v) => w.write(v)); } finally { w.releaseLock(); }
+        }
       }
     }
     await writable.close();
   } catch (err) {
     try { await writable.abort(err); } catch (_) {}
   }
+}
+async function apiMediaStats() {
+  const cache = await l2Open();
+  const reqs = mstat.l1Hit + mstat.l1Join + mstat.l1Miss;
+  return json({
+    ...mstat, uptimeMs: Date.now() - mstat.since,
+    l1Bytes, l1Max, l1Blocks: l1.size, flying: flying.size, l2Enabled: !!cache,
+    l1HitRate: reqs ? (mstat.l1Hit + mstat.l1Join) / reqs : 0,
+  });
 }
 const CRC_T = (() => {
   const t = new Uint32Array(256);
@@ -722,16 +1067,19 @@ async function apiDelete(R) {
     }
     if (hits.length) tx.setShares(shares);
     const cm = childMap(ix);
+    const files = [];
     const kill = (id) => {
       const e = ix.items[id];
       if (!e) return;
+      if (e.t === 'f') files.push(e.id);
       if (e.t === 'f') for (let i = 0; i < e.c; i++) tx.tree.push({ path: chunkPath(e.id, i), mode: '100644', type: 'blob', sha: null });
       else (cm.get(id) || []).forEach((c) => kill(c.id));
       delete ix.items[id];
     };
     ids.forEach(kill);
-    return { shares: hits.length };
+    return { shares: hits.length, files };
   });
+  purgeMedia(info.files || []);
   return json({ ok: true, shares: info.shares });
 }
 async function apiDirs(R) {
@@ -836,7 +1184,16 @@ async function serveFile(R, e, dl) {
   if (/\.svg$/i.test(e.n)) h['Content-Security-Policy'] = 'sandbox';
   if (len === 0 || request.method === 'HEAD') return new Response(null, { status, headers: h });
   const { readable, writable } = new FixedLengthStream(len);
-  ctx.waitUntil(pipeFile(env, e, start, end, writable));
+  if (status === 206 && len <= MEDIA.MAX_RANGE) {
+    // 小范围：块缓存（命中不访问 GitHub；缺失的块合并成一次上游 Range 请求）
+    const plan = planRange(env, ctx, e, start, end);
+    mstat.reqCached++;
+    h['X-Gp-Cache'] = plan.miss ? (plan.hit || plan.join ? 'partial' : 'miss') : 'hit';
+    ctx.waitUntil(writeRange(plan, writable));
+  } else {
+    mstat.reqStream++;
+    ctx.waitUntil(pipeFile(env, e, start, end, writable));
+  }
   return new Response(readable, { status, headers: h });
 }
 async function apiFile(R) {
@@ -844,7 +1201,7 @@ async function apiFile(R) {
   if (!validId(id)) throw new HttpError(400, '参数错误');
   const find = async (cached) => {
     const head = cached ? await getHeadCached(R.env) : await getHead(R.env);
-    return (await loadIndex(R.env, head)).items[id];
+    return (await loadIndexRO(R.env, head)).items[id];
   };
   let e = await find(true);
   if (!e || e.t !== 'f') e = await find(false); // 缓存可能稍旧：回退到实时查询
@@ -972,7 +1329,7 @@ const inShare = (ix, s, id) => s.items.some((r) => isUnder(ix, id, r));
 async function openShare(R, sid, need = true, cached = false) {
   if (!validId(sid)) throw new HttpError(404, '分享不存在或已被取消');
   const head = cached ? await getHeadCached(R.env) : await getHead(R.env);
-  const [shares, index] = await Promise.all([loadShares(R.env, head), loadIndex(R.env, head)]);
+  const [shares, index] = await Promise.all([loadShares(R.env, head), loadIndexRO(R.env, head)]);
   const s = shares.items[sid];
   if (!s) throw new HttpError(404, '分享不存在或已被取消');
   if (s.exp && s.exp < Date.now()) throw new HttpError(410, '分享已过期');
@@ -1182,6 +1539,7 @@ const ROUTES = {
   'PUT upload/blob': apiBlob,
   'POST upload/finish': apiFinish,
   'GET file': apiFile,
+  'GET media-stats': apiMediaStats,
   'HEAD file': apiFile,
   'GET zip': apiZip,
   'GET office-url': apiOfficeUrl,
@@ -1278,16 +1636,39 @@ export default {
   },
 };
 
-const SW_JS = String.raw`/* Gitpan 媒体加速（Service Worker）
- * 拦截 <video> / <audio> 发起的 Range 请求，把它们拆成 4MB 的分段并多线程并发下载，
- * 已下载的分段缓存在内存（LRU，最多约 96MB），向播放器按顺序流式返回，从而减少卡顿、加快起播与拖动进度。 */
-var SEG = 4 * 1024 * 1024;
-var MAXC = 96 * 1024 * 1024;
-var cache = new Map(); // 分段键 -> { p: Promise<Uint8Array>, size }
-var cbytes = 0;
-var metas = new Map(); // 文件键 -> { total, type }
-function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+const SW_JS = String.raw`/* Gitpan 媒体加速（Service Worker） v2
+ * 拦截 <video> / <audio> 发起的 Range 请求，拆成与 GitHub 20MB 分片对齐的小分段（1 / 2 / 4MB，由页面按设备决定），
+ * 多线程并发下载并缓存在内存里，按顺序流式返回给播放器。
+ *
+ * 与 v1 的区别：
+ *  - 分段大小、并发数、缓存上限由页面传入（mt / sg / cm 参数），并按网络状况自动降并发；
+ *  - 所有分段请求经过一个“优先级队列”：播放器正在等的分段最高，随后是向前预读，再后是顺序预取；
+ *  - 拖动进度条（请求位置不连续）→ 立刻放弃旧位置上“没有人在等”的预读：排队中的直接移除，下载中的 abort；
+ *  - 同一分段的并发请求合并（Promise 复用 + 引用计数），没有任何请求需要的分段会被取消；
+ *  - 缓存按“播放位置”淘汰：已关闭文件优先，其次是当前位置前方很远 / 后方的分段；正在使用的、MP4 头尾元数据分段不淘汰；
+ *  - 字节数只在分段完成时记一次、淘汰时扣一次，不会重复计数。
+ * 缓存只在 SW 内存里，浏览器随时可能结束 SW，因此不能假设一定命中。 */
+'use strict';
+var MB = 1048576;
+var capBytes = 48 * MB; // 缓存上限（页面可通过消息调低，例如内存紧张时）
+var curConc = 4;
+var files = new Map(); // 文件键 -> 文件状态
+var ents = new Map(); // 文件键|分段大小|序号 -> 分段条目
+var queue = []; // 等待下载的条目
+var running = 0;
+var bytes = 0; // 已缓存的字节数（仅 state = done 的条目）
+var pendingKf = new Map();
+var st = { req: 0, seg: 0, segBytes: 0, hit: 0, miss: 0, aborted: 0, evict: 0, seeks: 0, hint: 0, workerHit: 0, workerMiss: 0, retry: 0, errors: 0, prefetch: 0, ttfbMs: 0, ttfbN: 0, started: Date.now() };
+var net = { kbps: 0, fails: 0, ok: 0 }; // kbps：单个分段下载速度的滑动平均（KB/s）
 function noop() {}
+function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
+function sleep(ms, sig) {
+  return new Promise(function (r) {
+    var t = setTimeout(r, ms);
+    if (sig) sig.addEventListener('abort', function () { clearTimeout(t); r(); });
+  });
+}
+function abortErr() { var e = new Error('aborted'); e.name = 'AbortError'; return e; }
 
 self.addEventListener('install', function () { self.skipWaiting(); });
 self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
@@ -1295,7 +1676,8 @@ self.addEventListener('fetch', function (e) {
   var req = e.request;
   if (req.method !== 'GET') return;
   var d = req.destination;
-  if (d !== 'video' && d !== 'audio') return;
+  // 播放器的请求，或页面显式标记（X-Gp-Sw）的 Range 读取（例如 MP4 关键帧索引分析）
+  if (d !== 'video' && d !== 'audio' && req.headers.get('X-Gp-Sw') !== '1') return;
   var u = new URL(req.url);
   if (u.origin !== self.location.origin) return;
   if (u.pathname !== '/api/file' && u.pathname !== '/api/s/file') return;
@@ -1304,24 +1686,235 @@ self.addEventListener('fetch', function (e) {
   if (!rg) return;
   var m = /^bytes=(\d*)-(\d*)$/.exec(rg.trim());
   if (!m || (m[1] === '' && m[2] === '')) return;
-  e.respondWith(handle(u, m, rg).catch(function () { return fetch(req); }));
+  var aux = d !== 'video' && d !== 'audio'; // 页面的辅助读取（如 MP4 分析）：可以用缓存，但不代表播放位置
+  e.respondWith(handle(u, m, rg, aux).catch(function () { return fetch(req); }));
+});
+self.addEventListener('message', function (ev) {
+  var d = ev.data || {}, f;
+  if (d.t === 'cfg') {
+    if (d.cap) { capBytes = clamp(d.cap, 4 * MB, 96 * MB); evict(); }
+  } else if (d.t === 'release') { // 预览关闭：放弃预读、解除保护，并把缓存压到较低水位
+    f = files.get(d.k);
+    if (f) { f.active = false; cancelAll(f); unpin(f); evict(Math.floor(capBytes / 4)); }
+  } else if (d.t === 'seek') { // 页面在 seeking 事件里给的提示，比播放器自己的 Range 请求更早
+    f = files.get(d.k);
+    if (f) seekHint(f, d.time);
+  } else if (d.t === 'kf') { // MP4 关键帧索引：[[秒, 字节偏移], ...]，由页面解析 moov 得到
+    f = files.get(d.k);
+    if (f) f.kf = d.idx; else pendingKf.set(d.k, d.idx);
+    if (pendingKf.size > 8) pendingKf.delete(pendingKf.keys().next().value);
+  } else if (d.t === 'stats' && ev.source) {
+    ev.source.postMessage({ t: 'stats', v: snapshot() });
+  }
 });
 
-async function handle(u, m, rg) {
-  var threads = Math.max(1, Math.min(8, parseInt(u.searchParams.get('mt'), 10) || 4));
+function snapshot() {
+  return {
+    st: st, bytes: bytes, cap: capBytes, ents: ents.size, running: running, queued: queue.length, files: files.size,
+    kbps: Math.round(net.kbps), conc: effConc(), hitRate: st.hit + st.miss ? st.hit / (st.hit + st.miss) : 0,
+    ttfbMs: st.ttfbN ? Math.round(st.ttfbMs / st.ttfbN) : 0,
+  };
+}
+/** 有效并发：页面给的并发数，在网速很慢或连续出错时下调（更多并发在慢网络下只会让“当前最需要的分段”更慢） */
+function effConc() {
+  var c = curConc;
+  if (net.kbps && net.kbps < 350) c = Math.min(c, 2);
+  if (net.fails >= 3) c = Math.max(1, c - 1);
+  return c;
+}
+function cfgFrom(u) {
+  var mt = parseInt(u.searchParams.get('mt'), 10) || 4;
+  var sg = parseInt(u.searchParams.get('sg'), 10);
+  var cm = parseInt(u.searchParams.get('cm'), 10);
+  // 分段只允许 1 / 2 / 4MB：它们都能整除 20MB 的 GitHub 分片，所以一个分段不会跨越两个 GitHub 分片
+  return { conc: clamp(mt, 1, 8), seg: (sg === 1 || sg === 2 || sg === 4 ? sg : 2) * MB, cap: clamp(cm || 48, 8, 96) * MB };
+}
+function getFile(key, url, cfg) {
+  var f = files.get(key);
+  if (!f) {
+    if (files.size >= 24) { // 文件状态表也要有上限：丢弃最久没用的、且没有缓存分段的
+      var it = files.keys(), k;
+      while (!(k = it.next()).done) {
+        var o = files.get(k.value), used = false;
+        ents.forEach(function (e) { if (e.f === o) used = true; });
+        if (!used) { files.delete(k.value); break; }
+      }
+    }
+    f = { key: key, url: url, seg: cfg.seg, total: 0, type: 'application/octet-stream', focus: 0, epoch: 0, active: true,
+      lastSeg: -1, tail: false, kf: pendingKf.get(key) || null };
+    pendingKf.delete(key);
+    files.set(key, f);
+  }
+  f.active = true;
+  return f;
+}
+
+/* ---------- 分段条目 ---------- */
+function ekey(f, idx) { return f.key + '|' + f.seg + '|' + idx; }
+/** 取得 / 创建分段。hold = 调用者将等待它（引用计数 +1）；pf = 预取（没有人在等，但属于当前位置） */
+function want(f, idx, prio, hold, pf) {
+  var k = ekey(f, idx), e = ents.get(k);
+  if (e) {
+    if (hold) e.refs++;
+    if (pf) e.pf = true;
+    if (e.state === 'q' && prio < e.prio) e.prio = prio;
+    e.t = Date.now();
+    ents.delete(k); ents.set(k, e); // 刷新 LRU 顺序
+    if (e.state === 'done') st.hit++;
+    return e;
+  }
+  e = { k: k, f: f, idx: idx, seg: f.seg, state: 'q', refs: hold ? 1 : 0, pf: !!pf, epoch: f.epoch, prio: prio, buf: null, size: 0,
+    pin: false, cancelled: false, ac: new AbortController(), t: Date.now(), p: null, resolve: null, reject: null };
+  e.p = new Promise(function (res, rej) { e.resolve = res; e.reject = rej; });
+  e.p.catch(noop);
+  ents.set(k, e);
+  queue.push(e);
+  st.miss++;
+  if (pf && !hold) st.prefetch++;
+  pump();
+  return e;
+}
+function pump() {
+  while (running < effConc() && queue.length) {
+    var best = 0, i;
+    for (i = 1; i < queue.length; i++) if (queue[i].prio < queue[best].prio) best = i;
+    var e = queue.splice(best, 1)[0];
+    if (e.cancelled) continue;
+    e.state = 'run';
+    running++;
+    startRun(e);
+  }
+}
+function startRun(e) {
+  fetchSeg(e).then(function (buf) {
+    running--;
+    if (e.cancelled && ents.get(e.k) !== e) { e.state = 'err'; e.reject(abortErr()); pump(); return; } // 已被放弃：丢弃结果，不记账
+    e.buf = buf; e.size = buf.length; e.state = 'done'; e.t = Date.now();
+    bytes += e.size; // 只在这里加一次；淘汰时只扣一次
+    e.resolve(buf);
+    evict();
+    pump();
+  }, function (err) {
+    running--;
+    e.state = 'err';
+    if (ents.get(e.k) === e) ents.delete(e.k);
+    if (!e.cancelled) { st.errors++; net.fails++; net.ok = 0; }
+    e.reject(err);
+    pump();
+  });
+}
+/** 某个等待者不再需要这个分段 */
+function release(e) {
+  e.refs--;
+  if (e.refs <= 0) maybeCancel(e);
+}
+function maybeCancel(e) {
+  if (e.state === 'done' || e.state === 'err' || e.refs > 0) return;
+  if (e.pf && e.epoch === e.f.epoch && e.f.active) return; // 属于当前位置的预取，保留
+  e.cancelled = true;
+  st.aborted++;
+  if (e.state === 'q') {
+    var i = queue.indexOf(e);
+    if (i >= 0) queue.splice(i, 1);
+    if (ents.get(e.k) === e) ents.delete(e.k);
+    e.state = 'err';
+    e.reject(abortErr());
+  } else {
+    if (ents.get(e.k) === e) ents.delete(e.k); // 立即移出：之后对同一分段的新请求会创建新条目，不会拿到被中止的这个
+    e.ac.abort(); // 下载中：中止网络请求，startRun 的失败分支负责收尾
+  }
+}
+/** 位置发生跳转后：放弃旧位置上没有人等待的预读 */
+function cancelStale(f) {
+  Array.from(ents.values()).forEach(function (e) {
+    if (e.f === f && e.state !== 'done' && e.refs <= 0 && e.epoch < f.epoch) maybeCancel(e);
+  });
+}
+function cancelAll(f) {
+  Array.from(ents.values()).forEach(function (e) { if (e.f === f && e.state !== 'done' && e.refs <= 0) { e.pf = false; maybeCancel(e); } });
+}
+function unpin(f) { ents.forEach(function (e) { if (e.f === f) e.pin = false; }); }
+
+/* ---------- 缓存淘汰 ---------- */
+function evict(limit) {
+  if (limit == null) limit = capBytes;
+  if (bytes <= limit) return;
+  var now = Date.now(), c = [];
+  ents.forEach(function (e) {
+    if (e.state === 'done' && e.refs <= 0 && !(e.pin && e.f.active)) c.push(e);
+  });
+  function score(e) {
+    if (!e.f.active) return 1e9 + (now - e.t); // 已关闭的文件：最久未用的先淘汰
+    var d = e.idx - e.f.focus; // 活动文件：离播放位置越远越先淘汰，后方（已播放）按 2 倍距离算
+    return d < 0 ? -d * 2 : d;
+  }
+  c.sort(function (a, b) { return score(b) - score(a); });
+  for (var i = 0; i < c.length && bytes > limit; i++) {
+    var e = c[i];
+    ents.delete(e.k);
+    bytes -= e.size;
+    e.buf = null;
+    e.state = 'gone';
+    st.evict++;
+  }
+}
+
+/* ---------- 下载一个分段（超时 + 重试 + 可中止） ---------- */
+async function fetchSeg(e) {
+  var f = e.f, a = e.idx * e.seg, b = a + e.seg - 1, lastErr;
+  for (var t = 0; t < 3; t++) {
+    if (e.cancelled) throw abortErr();
+    var timedOut = false, ac = e.ac;
+    var tm = setTimeout(function () { timedOut = true; ac.abort(); }, 30000); // 卡住保护：30 秒没完成就重试
+    try {
+      var t0 = performance.now();
+      var r = await fetch(f.url, { headers: { Range: 'bytes=' + a + '-' + b }, credentials: 'same-origin', signal: ac.signal });
+      if (r.status !== 206) { var er = new Error('HTTP ' + r.status); er.status = r.status; throw er; }
+      var cr = /\/(\d+)\s*$/.exec(r.headers.get('Content-Range') || '');
+      var total = cr ? parseInt(cr[1], 10) : 0;
+      if (total) { f.total = total; f.type = r.headers.get('Content-Type') || f.type; }
+      var ttfb = performance.now() - t0;
+      var buf = new Uint8Array(await r.arrayBuffer());
+      if (total && buf.length !== Math.min(e.seg, total - a)) throw new Error('分段长度不符');
+      var ms = Math.max(1, performance.now() - t0);
+      var kbps = buf.length / 1024 / (ms / 1000);
+      net.kbps = net.kbps ? net.kbps * 0.7 + kbps * 0.3 : kbps;
+      if (++net.ok >= 5) { net.fails = 0; }
+      st.seg++; st.segBytes += buf.length; st.ttfbMs += ttfb; st.ttfbN++;
+      var xc = r.headers.get('X-Gp-Cache');
+      if (xc === 'hit') st.workerHit++; else if (xc) st.workerMiss++;
+      return buf;
+    } catch (err) {
+      lastErr = err;
+      if (e.cancelled) throw abortErr();
+      if (timedOut) { e.ac = new AbortController(); }
+      else if (err.status && err.status < 500 && err.status !== 429 && err.status !== 404) break;
+      st.retry++;
+      await sleep(400 * (t + 1), e.ac.signal);
+    } finally { clearTimeout(tm); }
+  }
+  throw lastErr;
+}
+
+/* ---------- 处理一个 Range 请求 ---------- */
+async function handle(u, m, rg, aux) {
+  var cfg = cfgFrom(u);
   var clean = new URL(u.href);
-  clean.searchParams.delete('mt');
-  var url = clean.pathname + clean.search;
-  var key = url;
-  var meta = metas.get(key);
-  if (!meta) {
+  clean.searchParams.delete('mt'); clean.searchParams.delete('sg'); clean.searchParams.delete('cm');
+  var url = clean.pathname + clean.search, key = url;
+  var f = getFile(key, url, cfg);
+  curConc = cfg.conc;
+  capBytes = cfg.cap;
+  st.req++;
+  var SEG = f.seg;
+  if (!f.total) {
     // 第一次访问该文件：先下载起始位置所在的分段，顺便从 Content-Range 得到文件总大小
     var idx0 = m[1] === '' ? 0 : Math.floor(parseInt(m[1], 10) / SEG);
-    await seg(key, url, idx0);
-    meta = metas.get(key);
-    if (!meta) return fetch(url, { headers: { Range: rg }, credentials: 'same-origin' });
+    var e0 = want(f, idx0, 0, true, false);
+    try { await e0.p; } finally { release(e0); }
+    if (!f.total) return fetch(url, { headers: { Range: rg }, credentials: 'same-origin' });
   }
-  var total = meta.total, start, end;
+  var total = f.total, start, end;
   if (m[1] === '') {
     start = Math.max(0, total - parseInt(m[2], 10));
     end = total - 1;
@@ -1330,37 +1923,64 @@ async function handle(u, m, rg) {
     end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
   }
   if (start >= total || start > end) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + total } });
-  var first = Math.floor(start / SEG), last = Math.floor(end / SEG);
-  var nextFetch = first, nextEmit = first, pend = {};
-  function pump() {
-    // 保持最多 threads 个分段同时处于“下载中 / 等待输出”状态
-    while (nextFetch <= last && nextFetch - nextEmit < threads) {
-      var p = seg(key, url, nextFetch);
-      p.catch(noop);
-      pend[nextFetch] = p;
+  var first = Math.floor(start / SEG), last = Math.floor(end / SEG), tailIdx = Math.floor((total - 1) / SEG);
+
+  // 位置判断：与上一次请求连续 → 顺序播放；否则视为拖动，放弃旧位置的预读
+  if (aux) {
+    // 辅助读取不改变播放位置：不触发拖动判断、不取消预读、不影响淘汰评分
+  } else if (first === tailIdx && tailIdx > 1 && f.lastSeg !== tailIdx && f.lastSeg !== tailIdx - 1 && !m[2]) {
+    // 常见于 moov 在文件末尾的 MP4：播放器先读尾部元数据再回到开头。头尾两个分段保护起来不被淘汰。
+    f.tail = true;
+    pinSeg(f, tailIdx); pinSeg(f, 0);
+  } else {
+    if (f.lastSeg >= 0 && first !== f.lastSeg && first !== f.lastSeg + 1) { f.epoch++; st.seeks++; cancelStale(f); }
+    f.focus = first;
+  }
+
+  var nextFetch = first, nextEmit = first, held = {}, closed = false;
+  function window_() { return Math.max(1, effConc()); } // 向前预读的窗口（以播放器已读到的位置为起点）
+  function top() {
+    while (nextFetch <= last && nextFetch - nextEmit < window_()) {
+      held[nextFetch] = want(f, nextFetch, nextFetch - nextEmit, true, false);
       nextFetch++;
     }
+    for (var k in held) if (held[k].state === 'q') held[k].prio = Math.min(held[k].prio, Number(k) - nextEmit);
   }
+  function cleanup() {
+    closed = true;
+    for (var k in held) release(held[k]);
+    held = {};
+    nextFetch = last + 1;
+  }
+  var reqLen = end - start + 1;
   var stream = new ReadableStream({
-    start: function () { pump(); },
+    start: function () { top(); },
     pull: async function (c) {
+      if (closed) return;
       if (nextEmit > last) { c.close(); return; }
-      pump();
-      var i = nextEmit, buf;
-      try { buf = await pend[i]; } catch (err) { c.error(err); return; }
-      delete pend[i];
+      top();
+      var i = nextEmit, e = held[i], buf;
+      try { buf = await e.p; } catch (err) { cleanup(); c.error(err); return; }
+      if (closed) return;
+      delete held[i];
       nextEmit++;
+      if (!aux) { f.lastSeg = i; f.focus = Math.max(f.focus, i); }
       var s = i * SEG, from = Math.max(start - s, 0), to = Math.min(end - s + 1, buf.length);
-      c.enqueue(buf.slice(from, to));
-      pump();
-      if (nextEmit > last) c.close();
+      c.enqueue(from === 0 && to === buf.length ? buf : buf.subarray(from, to)); // 视图，不复制
+      release(e);
+      top();
+      if (nextEmit > last) {
+        c.close();
+        closed = true;
+        if (!aux && end < total - 1 && reqLen >= SEG / 2) prefetchAfter(f, last + 1);
+      }
     },
-    cancel: function () { pend = {}; nextFetch = last + 1; },
+    cancel: function () { cleanup(); },
   });
   return new Response(stream, {
     status: 206,
     headers: {
-      'Content-Type': meta.type,
+      'Content-Type': f.type,
       'Content-Length': String(end - start + 1),
       'Content-Range': 'bytes ' + start + '-' + end + '/' + total,
       'Accept-Ranges': 'bytes',
@@ -1368,54 +1988,31 @@ async function handle(u, m, rg) {
     },
   });
 }
-
-function seg(key, url, idx) {
-  var ck = key + '#' + idx;
-  var hit = cache.get(ck);
-  if (hit) { cache.delete(ck); cache.set(ck, hit); return hit.p; }
-  var ent = { p: null, size: 0 };
-  ent.p = load(key, url, idx).then(function (buf) {
-    ent.size = buf.length;
-    cbytes += buf.length;
-    trim();
-    return buf;
-  }, function (err) {
-    if (cache.get(ck) === ent) cache.delete(ck);
-    throw err;
-  });
-  cache.set(ck, ent);
-  return ent.p;
+function pinSeg(f, idx) {
+  var e = ents.get(ekey(f, idx));
+  if (e) e.pin = true; else want(f, idx, 500, false, true).pin = true;
 }
-function trim() {
-  if (cbytes <= MAXC) return;
-  var keys = Array.from(cache.keys());
-  for (var i = 0; i < keys.length && cbytes > MAXC; i++) {
-    var v = cache.get(keys[i]);
-    if (v && v.size) { cache.delete(keys[i]); cbytes -= v.size; }
+/** 顺序读取（例如 Safari 的有界 Range）：在请求之间低优先级预取后面几个分段，但不超过缓存预算的 75% */
+function prefetchAfter(f, from) {
+  var n = Math.min(effConc(), 3), lastIdx = Math.floor((f.total - 1) / f.seg);
+  for (var i = 0; i < n && from + i <= lastIdx; i++) {
+    if (bytes + f.seg * (i + 1) > capBytes * 0.75) break;
+    want(f, from + i, 1000 + i, false, true);
   }
 }
-async function load(key, url, idx) {
-  var a = idx * SEG, b = a + SEG - 1, lastErr;
-  for (var t = 0; t < 3; t++) {
-    try {
-      var r = await fetch(url, { headers: { Range: 'bytes=' + a + '-' + b }, credentials: 'same-origin' });
-      if (r.status !== 206) { var er = new Error('HTTP ' + r.status); er.status = r.status; throw er; }
-      var cr = /\/(\d+)\s*$/.exec(r.headers.get('Content-Range') || '');
-      var total = cr ? parseInt(cr[1], 10) : 0;
-      if (total) {
-        if (metas.size > 100) metas.delete(metas.keys().next().value);
-        metas.set(key, { total: total, type: r.headers.get('Content-Type') || 'application/octet-stream' });
-      }
-      var buf = new Uint8Array(await r.arrayBuffer());
-      if (total && buf.length !== Math.min(SEG, total - a)) throw new Error('分段长度不符');
-      return buf;
-    } catch (err) {
-      lastErr = err;
-      if (err.status && err.status < 500 && err.status !== 429 && err.status !== 404) break;
-      await sleep(400 * (t + 1));
-    }
-  }
-  throw lastErr;
+/** 页面报告了拖动：先放弃旧位置的预读；有关键帧索引就直接预取目标关键帧所在分段（不做线性估算） */
+function seekHint(f, time) {
+  st.hint++;
+  f.epoch++;
+  cancelStale(f);
+  var kf = f.kf;
+  if (!kf || !kf.length || !(time >= 0) || !f.total) return;
+  var lo = 0, hi = kf.length - 1;
+  while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (kf[mid][0] <= time) lo = mid; else hi = mid - 1; }
+  var idx = Math.min(Math.floor(kf[lo][1] / f.seg), Math.floor((f.total - 1) / f.seg));
+  f.focus = idx;
+  want(f, idx, 5, false, true);
+  want(f, idx + 1, 6, false, true);
 }
 `;
 
@@ -1531,6 +2128,7 @@ button{cursor:pointer;border:0;background:none}
 .fi.th img{width:100%;height:100%;object-fit:cover;display:block;animation:fade .3s both}
 .fi .vb{position:absolute;right:2px;bottom:2px;width:16px;height:16px;border-radius:50%;background:rgba(0,0,0,.62);color:#fff;display:flex;align-items:center;justify-content:center}
 .fi .vb .ic{width:9px;height:9px;margin-left:1px}.fi .vb svg{fill:#fff;stroke:#fff}
+.fi.tn img{filter:blur(2px);transform:scale(1.15)}
 .t-dir{--c:#f59e0b}.t-img{--c:#10b981}.t-txt{--c:#64748b}.t-code{--c:#6366f1}.t-video{--c:#ec4899}.t-audio{--c:#8b5cf6}.t-zip{--c:#f97316}.t-pdf{--c:#ef4444}.t-office{--c:#2563eb}.t-file{--c:#94a3b8}
 .cb{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;cursor:pointer}
 .cb input{position:absolute;opacity:0;width:0;height:0}
@@ -1628,6 +2226,9 @@ button{cursor:pointer;border:0;background:none}
 .pvc.info p{color:var(--sub)}
 .nav{position:absolute;top:50%;width:44px;height:44px;margin-top:-22px;border-radius:50%;background:rgba(20,24,33,.55);color:#fff;display:flex;align-items:center;justify-content:center;transition:background .2s,transform .2s,opacity .2s;z-index:2;backdrop-filter:blur(4px)}
 .nav:hover{background:rgba(20,24,33,.85)}.nav:active{transform:scale(.92)}.nav.l{left:14px}.nav.r{right:14px}.nav.l .ic{transform:rotate(180deg)}
+.pvc{position:relative}.pvc img.ph{position:absolute;inset:0;margin:auto;filter:blur(8px);opacity:.9}
+.pvi{position:absolute;top:10px;left:50%;transform:translateX(-50%);max-width:92%;background:rgba(0,0,0,.62);color:#fff;font-size:12px;padding:4px 12px;border-radius:14px;z-index:2;display:flex;flex-direction:column;align-items:center;text-align:center;pointer-events:none}.pvi small{opacity:.85;font-size:11px;white-space:normal}
+.pvf{position:absolute;top:48px;right:10px;display:flex;flex-direction:column;gap:6px;z-index:2;align-items:flex-end}.pvf .btn{padding:4px 10px;font-size:12px;background:rgba(0,0,0,.55);color:#fff;border:0}.pvf img{width:96px;height:54px;object-fit:cover;border-radius:6px;cursor:pointer;border:1px solid rgba(255,255,255,.7)}
 .pvs{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
 /* 设置页 / 我的分享页 */
 .setv{position:fixed;inset:0;z-index:150;background:var(--bg);overflow:auto;opacity:0;transform:translateY(28px);transition:opacity .3s,transform .45s var(--ease);padding-bottom:70px}
@@ -1713,13 +2314,13 @@ select.inp{width:auto;min-width:140px;padding:0 10px}
 <div id="topbar"></div>
 <div id="app"></div>
 <div id="toasts"></div>
-<div id="version">版本0.1.1(b1)</div>
+<div id="version">版本0.1.2b</div>
 <script>
 (function () {
 'use strict';
 /* ================= 基础工具 ================= */
 var CHUNK = 20 * 1024 * 1024;
-var VER = '0.1.1(b1)';
+var VER = '0.1.2b';
 var $ = function (s, r) { return (r || document).querySelector(s); };
 function ls(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {} return null; }
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -2719,61 +3320,570 @@ async function collectDrop(items) {
   for (var k = 0; k < entries.length; k++) await walk(entries[k], []);
   return out;
 }
+/* ================= 二进制解析（无 DOM 依赖）=================
+ * 图片头探测、音频内嵌封面（MP3 ID3v2.2/2.3/2.4、FLAC、M4A）、MP4 布局与关键帧索引。
+ * 所有解析都通过 rd(offset, length) 按需读取，只读取必要的字节范围，绝不读取整个文件。 */
+var COVER_MAX = 8 * 1024 * 1024; // 内嵌封面原图上限
+function u16le(b, o) { return b[o] | (b[o + 1] << 8); }
+function u32le(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
+function u16be(b, o) { return (b[o] << 8) | b[o + 1]; }
+function u32be(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+function u64be(b, o) { return u32be(b, o) * 4294967296 + u32be(b, o + 4); }
+function synch(b, o) { return (b[o] & 127) * 2097152 + (b[o + 1] & 127) * 16384 + (b[o + 2] & 127) * 128 + (b[o + 3] & 127); }
+function latin(b, s, e) { var t = ''; for (var i = s; i < e && i < b.length; i++) t += String.fromCharCode(b[i]); return t; }
+
+/* ---------- 图片头：尺寸 + EXIF 方向（用于在解码前拒绝超大图、决定是否能在解码阶段缩放） ---------- */
+function probeImage(b) {
+  var n = b.length;
+  if (n >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return { t: 'png', w: u32be(b, 16), h: u32be(b, 20), o: 1 };
+  if (n >= 10 && latin(b, 0, 3) === 'GIF') return { t: 'gif', w: u16le(b, 6), h: u16le(b, 8), o: 1 };
+  if (n >= 26 && b[0] === 0x42 && b[1] === 0x4d) { var bh = u32le(b, 22) | 0; return { t: 'bmp', w: u32le(b, 18), h: Math.abs(bh), o: 1 }; }
+  if (n >= 30 && latin(b, 0, 4) === 'RIFF' && latin(b, 8, 12) === 'WEBP') {
+    var ck = latin(b, 12, 16);
+    if (ck === 'VP8X') return { t: 'webp', w: (b[24] | (b[25] << 8) | (b[26] << 16)) + 1, h: (b[27] | (b[28] << 8) | (b[29] << 16)) + 1, o: 1 };
+    if (ck === 'VP8 ') return { t: 'webp', w: u16le(b, 26) & 0x3fff, h: u16le(b, 28) & 0x3fff, o: 1 };
+    if (ck === 'VP8L') { var v = u32le(b, 21); return { t: 'webp', w: (v & 0x3fff) + 1, h: ((v >> 14) & 0x3fff) + 1, o: 1 }; }
+    return null;
+  }
+  if (n >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    var i = 2, o = 1;
+    while (i + 4 < n) {
+      if (b[i] !== 0xff) { i++; continue; }
+      var m = b[i + 1];
+      if (m === 0xff) { i++; continue; }
+      if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+      var len = u16be(b, i + 2);
+      if ((m >= 0xc0 && m <= 0xcf) && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+        if (i + 9 > n) break;
+        return { t: 'jpeg', w: u16be(b, i + 7), h: u16be(b, i + 5), o: o };
+      }
+      if (m === 0xe1 && latin(b, i + 4, i + 10) === 'Exif\0\0') o = exifOrient(b, i + 10, Math.min(n, i + 2 + len)) || o;
+      if (m === 0xda) break; // 扫描数据开始，之后不会再有 SOF
+      i += 2 + len;
+    }
+    return { t: 'jpeg', w: 0, h: 0, o: o };
+  }
+  return null;
+}
+function exifOrient(b, t, end) {
+  if (t + 8 > end) return 0;
+  var le = b[t] === 0x49; // 'II' 小端，'MM' 大端
+  var r16 = function (p) { return le ? u16le(b, p) : u16be(b, p); }, r32 = function (p) { return le ? u32le(b, p) : u32be(b, p); };
+  var ifd = t + r32(t + 4);
+  if (ifd + 2 > end) return 0;
+  var cnt = r16(ifd);
+  for (var k = 0; k < cnt && ifd + 2 + k * 12 + 12 <= end; k++) {
+    var p = ifd + 2 + k * 12;
+    if (r16(p) === 0x0112) { var v = r16(p + 8); return v >= 1 && v <= 8 ? v : 0; }
+  }
+  return 0;
+}
+
+/* ---------- 按偏移读取：本地 File 直接切片；远程文件用 Range 请求 ---------- */
+async function fetchBytes(src, off, len, sig) {
+  if (src.file) return new Uint8Array(await src.file.slice(off, off + len).arrayBuffer());
+  var h = { Range: 'bytes=' + off + '-' + (off + len - 1) };
+  if (src.sw) h['X-Gp-Sw'] = '1'; // 让 Service Worker 用它的分段缓存响应（与播放器共用缓存）
+  var r = await fetch(src.url, { credentials: 'same-origin', headers: h, signal: sig });
+  if (r.status === 416) return new Uint8Array(0);
+  if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
+  if (r.status !== 200) throw new Error('HTTP ' + r.status);
+  // 服务器忽略了 Range（返回 200）：只读取需要的部分，然后立即停止下载
+  var rd = r.body.getReader(), skip = off, parts = [], got = 0;
+  try {
+    while (got < len) {
+      var x = await rd.read();
+      if (x.done) break;
+      var v = x.value;
+      if (skip > 0) { var cut = Math.min(skip, v.length); skip -= cut; v = v.subarray(cut); }
+      if (!v.length) continue;
+      if (v.length > len - got) v = v.subarray(0, len - got);
+      parts.push(v); got += v.length;
+    }
+  } finally { rd.cancel().catch(function () {}); }
+  var out = new Uint8Array(got), p = 0;
+  parts.forEach(function (v) { out.set(v, p); p += v.length; });
+  return out;
+}
+/** 带窗口的读取器：小读取合并成 256KB 对齐的窗口（与 Worker 的块缓存对齐），避免为了几个字节发一次请求 */
+function bufReader(src, sig) {
+  var WIN = 256 * 1024, win = null, wOff = 0, n = 0;
+  var rd = async function (off, len) {
+    if (len <= 0) return new Uint8Array(0);
+    if (src.file) return fetchBytes(src, off, len, sig);
+    if (len > WIN) { n++; return fetchBytes(src, off, len, sig); }
+    if (win && off >= wOff && off + len <= wOff + win.length) return win.subarray(off - wOff, off - wOff + len);
+    var a = Math.floor(off / WIN) * WIN, span = off + len > a + WIN ? 2 * WIN : WIN;
+    var b = await fetchBytes(src, a, span, sig);
+    n++;
+    win = b; wOff = a;
+    return b.subarray(off - a, Math.min(b.length, off - a + len));
+  };
+  rd.count = function () { return n; };
+  return rd;
+}
+
+/* ---------- MP3：ID3v2 的 APIC（v2.2 为 PIC）帧 ---------- */
+function parseApic(f, v22) {
+  var enc = f[0], i = 1, type;
+  if (v22) i += 3; else { while (i < f.length && f[i] !== 0) i++; i++; } // MIME / 图片格式
+  type = f[i]; i++;
+  if (enc === 1 || enc === 2) { while (i + 1 < f.length && !(f[i] === 0 && f[i + 1] === 0)) i += 2; i += 2; } // UTF-16 描述，以 00 00 结束
+  else { while (i < f.length && f[i] !== 0) i++; i++; }
+  if (i >= f.length) return null;
+  return { type: type, data: f.subarray(i) };
+}
+function deUnsync(d) { // 还原“同步安全”转换：FF 00 → FF
+  var o = [], k;
+  for (k = 0; k < d.length; k++) { o.push(d[k]); if (d[k] === 0xff && d[k + 1] === 0) k++; }
+  return Uint8Array.from(o);
+}
+/** 只读取标签头，然后逐帧跳读帧头；只有 APIC 帧才读取内容。遇到异常标签返回 null（不抛错）。 */
+async function id3Cover(rd) {
+  try {
+    var h = await rd(0, 10);
+    if (h.length < 10 || latin(h, 0, 3) !== 'ID3') return null;
+    var ver = h[3], flags = h[5], size = synch(h, 6);
+    if (ver < 2 || ver > 4 || size < 10) return null;
+    var whole = null;
+    if (flags & 0x80) { // 全局“同步安全”：必须先整体还原，再解析帧
+      if (size > COVER_MAX + 64 * 1024) return null;
+      whole = deUnsync(await rd(10, size));
+    }
+    var idLen = ver === 2 ? 3 : 4, hdLen = ver === 2 ? 6 : 10, end = whole ? whole.length : size;
+    var rdt = whole ? async function (o, n) { return whole.subarray(o, o + n); } : function (o, n) { return rd(10 + o, n); };
+    var p = 0;
+    if (flags & 0x40) { // 扩展头
+      var eh = await rdt(0, 4);
+      p = ver === 4 ? synch(eh, 0) : u32be(eh, 0) + 4;
+    }
+    var best = null;
+    for (var n = 0; n < 512 && p + hdLen <= end; n++) {
+      var fh = await rdt(p, hdLen);
+      if (fh.length < hdLen || fh[0] === 0) break; // 填充
+      var id = latin(fh, 0, idLen), fs, fl = 0;
+      if (ver === 2) fs = (fh[3] << 16) | (fh[4] << 8) | fh[5];
+      else { fs = ver === 4 ? synch(fh, 4) : u32be(fh, 4); fl = (fh[8] << 8) | fh[9]; }
+      if (fs <= 0 || p + hdLen + fs > end) break;
+      if ((id === 'APIC' || id === 'PIC') && fs <= COVER_MAX) {
+        var skipFrame = false, extra = 0, unsync = false;
+        if (ver === 3) { if (fl & 0x00c0) skipFrame = true; else if (fl & 0x0020) extra = 1; } // 压缩 / 加密：无法读取；分组标识 1 字节
+        if (ver === 4) { if (fl & 0x000c) skipFrame = true; if (fl & 0x0040) extra += 1; if (fl & 0x0001) extra += 4; if (fl & 0x0002) unsync = true; }
+        if (!skipFrame) {
+          var body = await rdt(p + hdLen, fs);
+          if (unsync) body = deUnsync(body);
+          var pic = parseApic(body.subarray(extra), ver === 2);
+          if (pic && pic.data.length > 16 && (!best || (pic.type === 3 && best.type !== 3))) best = { type: pic.type, data: pic.data.slice() };
+          if (best && best.type === 3) break;
+        }
+      }
+      p += hdLen + fs;
+    }
+    return best ? best.data : null;
+  } catch (e) { return null; }
+}
+
+/* ---------- FLAC：METADATA_BLOCK_PICTURE（块类型 6） ---------- */
+async function flacCover(rd) {
+  try {
+    var off = 0, h = await rd(0, 10);
+    if (h.length >= 10 && latin(h, 0, 3) === 'ID3') off = 10 + synch(h, 6); // 文件开头有 ID3 标签
+    var m = await rd(off, 4);
+    if (m.length < 4 || latin(m, 0, 4) !== 'fLaC') return null;
+    off += 4;
+    var best = null;
+    for (var n = 0; n < 128; n++) {
+      var b = await rd(off, 4);
+      if (b.length < 4) break;
+      var type = b[0] & 0x7f, last = b[0] & 0x80, len = (b[1] << 16) | (b[2] << 8) | b[3];
+      if (type === 6 && len > 32 && len <= COVER_MAX + 4096) {
+        var d = await rd(off + 4, len), pt = u32be(d, 0), p = 8 + u32be(d, 4);
+        p += 4 + u32be(d, p); // 描述
+        p += 16; // 宽、高、色深、颜色数
+        var dl = u32be(d, p); p += 4;
+        if (dl > 16 && dl <= COVER_MAX && p + dl <= d.length && (!best || pt === 3)) best = { pt: pt, data: d.slice(p, p + dl) };
+        if (best && best.pt === 3) break;
+      }
+      if (last) break;
+      off += 4 + len; // 非图片块：直接跳过，不读取内容
+    }
+    return best ? best.data : null;
+  } catch (e) { return null; }
+}
+
+/* ---------- MP4 / M4A：容器索引（只读取盒子头，跳过 mdat） ---------- */
+async function boxAt(rd, off, end) {
+  if (off + 8 > end) return null;
+  var h = await rd(off, 16);
+  if (h.length < 8) return null;
+  var sz = u32be(h, 0), hd = 8, type = latin(h, 4, 8);
+  if (sz === 1) { if (h.length < 16) return null; sz = u64be(h, 8); hd = 16; }
+  else if (sz === 0) sz = end - off;
+  if (sz < hd || off + sz > end) { if (off + sz > end && sz >= hd) sz = end - off; else return null; }
+  return { off: off, size: sz, hd: hd, type: type };
+}
+/** 沿着 path（例如 ['moov','udta','meta','ilst','covr','data']）逐层向下找盒子，每一层只读取盒子头 */
+async function mp4Find(rd, off, end, path) {
+  for (var n = 0; n < 256; n++) {
+    var b = await boxAt(rd, off, end);
+    if (!b) return null;
+    if (b.type === path[0]) {
+      if (path.length === 1) return b;
+      var cs = b.off + b.hd;
+      if (b.type === 'meta') { // meta 通常是 full box（4 字节版本 / 标志，其后第一个子盒 hdlr 的类型字段在 +8）；QuickTime 风格的没有（hdlr 在 +4）
+        var pk = await rd(cs, 12);
+        if (pk.length >= 12 && latin(pk, 8, 12) === 'hdlr') cs += 4;
+      }
+      return mp4Find(rd, cs, b.off + b.size, path.slice(1));
+    }
+    off += b.size;
+  }
+  return null;
+}
+async function m4aCover(rd, size) {
+  try {
+    var d = await mp4Find(rd, 0, size, ['moov', 'udta', 'meta', 'ilst', 'covr', 'data']); // moov 在文件末尾时也只读盒子头
+    if (!d) return null;
+    var len = d.size - d.hd - 8;
+    if (len < 16 || len > COVER_MAX) return null;
+    return (await rd(d.off + d.hd + 8, len)).slice();
+  } catch (e) { return null; }
+}
+/** 顶层盒子布局：moov 与 mdat 的先后决定是否为 “Fast Start” */
+async function mp4Layout(rd, size) {
+  var off = 0, lay = { brand: '', moov: null, mdat: null, boxes: 0, fastStart: false };
+  for (var n = 0; n < 64; n++) {
+    var b = await boxAt(rd, off, size);
+    if (!b) break;
+    lay.boxes++;
+    if (b.type === 'ftyp') lay.brand = latin(await rd(b.off + b.hd, 4), 0, 4);
+    if (b.type === 'moov' && !lay.moov) lay.moov = { off: b.off, size: b.size };
+    if (b.type === 'mdat' && !lay.mdat) lay.mdat = { off: b.off, size: b.size };
+    if (lay.moov && lay.mdat) break;
+    off += b.size;
+  }
+  lay.fastStart = !!(lay.moov && (!lay.mdat || lay.moov.off < lay.mdat.off));
+  return lay;
+}
+function coverMime(raw) {
+  return raw[0] === 0x89 ? 'image/png' : (raw[0] === 0x47 ? 'image/gif' : (raw[0] === 0x52 ? 'image/webp' : (raw[0] === 0x42 ? 'image/bmp' : 'image/jpeg')));
+}
+async function audioCover(rd, size, ext) {
+  var head = await rd(0, 12), raw = null;
+  var k = latin(head, 0, 3) === 'ID3' ? 'id3' : (latin(head, 0, 4) === 'fLaC' ? 'flac' : (latin(head, 4, 8) === 'ftyp' ? 'mp4' : ''));
+  if (!k) k = ext === 'mp3' ? 'id3' : (ext === 'flac' ? 'flac' : (ext === 'm4a' || ext === 'm4b' ? 'mp4' : ''));
+  if (k === 'id3') {
+    raw = await id3Cover(rd);
+    if (!raw && ext === 'flac') raw = await flacCover(rd); // FLAC 文件前面带 ID3
+  } else if (k === 'flac') raw = await flacCover(rd);
+  else if (k === 'mp4') raw = await m4aCover(rd, size);
+  return raw;
+}
+
+/* ---------- MP4 / MOV：moov 解析 → 时长 / 分辨率 / 编码 / 帧率 / 关键帧（时间 + 文件内真实字节偏移） ---------- */
+function kids(b, s, e) {
+  var out = [], p = s;
+  while (p + 8 <= e) {
+    var sz = u32be(b, p), hd = 8, t = latin(b, p + 4, p + 8);
+    if (sz === 1) { sz = u64be(b, p + 8); hd = 16; } else if (sz === 0) sz = e - p;
+    if (sz < hd || p + sz > e) break;
+    out.push({ t: t, s: p + hd, e: p + sz });
+    p += sz;
+  }
+  return out;
+}
+function kid(b, box, t) { var a = kids(b, box.s, box.e); for (var i = 0; i < a.length; i++) if (a[i].t === t) return a[i]; return null; }
+/**
+ * 关键帧偏移来自 stss（同步样本）+ stsc/stco(co64)/stsz（样本 → 块 → 文件偏移），时间来自 stts + ctts + elst。
+ * 不做任何线性估算；片段化 MP4（moof）没有 stbl 样本表，返回 frag: true。
+ */
+async function mp4Index(rd, size) {
+  var lay = await mp4Layout(rd, size), res = { layout: lay, dur: 0, w: 0, h: 0, codec: '', fps: 0, kf: [], frag: false };
+  if (!lay.moov) { res.err = '没有 moov'; return res; }
+  if (lay.moov.size > 32 * 1024 * 1024) { res.err = 'moov 过大'; return res; }
+  var b = await rd(lay.moov.off, lay.moov.size);
+  var moov = { s: 8, e: b.length };
+  if (u32be(b, 0) === 1) moov.s = 16;
+  var mvhd = kid(b, moov, 'mvhd'), mts = 1000;
+  if (mvhd) { var v1 = b[mvhd.s] === 1; mts = u32be(b, mvhd.s + (v1 ? 20 : 12)) || 1000; res.dur = (v1 ? u64be(b, mvhd.s + 24) : u32be(b, mvhd.s + 16)) / mts; }
+  if (kid(b, moov, 'mvex')) res.frag = true;
+  var traks = kids(b, moov.s, moov.e).filter(function (x) { return x.t === 'trak'; }), tr = null;
+  for (var i = 0; i < traks.length && !tr; i++) {
+    var md = kid(b, traks[i], 'mdia'), hd = md && kid(b, md, 'hdlr');
+    if (hd && latin(b, hd.s + 8, hd.s + 12) === 'vide') tr = { trak: traks[i], mdia: md };
+  }
+  if (!tr) { res.err = '没有视频轨'; return res; }
+  var tk = kid(b, tr.trak, 'tkhd');
+  if (tk) { res.w = u32be(b, tk.e - 8) / 65536; res.h = u32be(b, tk.e - 4) / 65536; }
+  var mdhd = kid(b, tr.mdia, 'mdhd'), ts = 1000, mdur = 0;
+  if (mdhd) { var m1 = b[mdhd.s] === 1; ts = u32be(b, mdhd.s + (m1 ? 20 : 12)) || 1000; mdur = m1 ? u64be(b, mdhd.s + 24) : u32be(b, mdhd.s + 16); }
+  var minf = kid(b, tr.mdia, 'minf'), stbl = minf && kid(b, minf, 'stbl');
+  if (!stbl) { res.err = '没有样本表'; return res; }
+  var stsd = kid(b, stbl, 'stsd');
+  if (stsd && stsd.s + 16 <= stsd.e) {
+    var fc = latin(b, stsd.s + 12, stsd.s + 16);
+    res.codec = fc;
+    var cfg = kids(b, stsd.s + 8 + 8 + 78, Math.min(stsd.e, stsd.s + 8 + u32be(b, stsd.s + 8))).filter(function (x) { return x.t === 'avcC'; })[0];
+    if (cfg && fc.indexOf('avc') === 0) res.codec = fc + '.' + [b[cfg.s + 1], b[cfg.s + 2], b[cfg.s + 3]].map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+  }
+  var stts = kid(b, stbl, 'stts'), stss = kid(b, stbl, 'stss'), ctts = kid(b, stbl, 'ctts'), stsz = kid(b, stbl, 'stsz'), stsc = kid(b, stbl, 'stsc');
+  var stco = kid(b, stbl, 'stco'), co64 = kid(b, stbl, 'co64');
+  if (!stts || !stsz || !stsc || !(stco || co64)) { res.err = '样本表不完整'; return res; }
+  var nSamples = u32be(b, stsz.s + 8), uniform = u32be(b, stsz.s + 4);
+  if (mdur > 0) res.fps = +(nSamples / (mdur / ts)).toFixed(3);
+  var syncs = [];
+  if (stss) { var sc = u32be(b, stss.s + 4); for (var q = 0; q < sc; q++) syncs.push(u32be(b, stss.s + 8 + q * 4)); }
+  else for (var z = 1; z <= nSamples; z++) syncs.push(z); // 没有 stss：每一帧都是关键帧
+  if (syncs.length > 200000) { res.err = '样本过多'; return res; }
+  // 1) 时间：stts（DTS）+ ctts（PTS 偏移）。同步样本号是递增的，所以两个游标只需向前走一遍
+  var sttsE = [], ctE = [], tc = u32be(b, stts.s + 4), cc = ctts ? u32be(b, ctts.s + 4) : 0, e1;
+  for (e1 = 0; e1 < tc; e1++) sttsE.push([u32be(b, stts.s + 8 + e1 * 8), u32be(b, stts.s + 12 + e1 * 8)]);
+  for (e1 = 0; e1 < cc; e1++) ctE.push([u32be(b, ctts.s + 8 + e1 * 8), u32be(b, ctts.s + 12 + e1 * 8) | 0]);
+  var si = 0, sStart = 1, sAcc = 0, ci = 0, cStart = 1, times = new Array(syncs.length);
+  for (var k = 0; k < syncs.length; k++) {
+    var no = syncs[k];
+    while (si < sttsE.length && no >= sStart + sttsE[si][0]) { sAcc += sttsE[si][0] * sttsE[si][1]; sStart += sttsE[si][0]; si++; }
+    var dts = si < sttsE.length ? sAcc + (no - sStart) * sttsE[si][1] : sAcc;
+    while (ci < ctE.length && no >= cStart + ctE[ci][0]) { cStart += ctE[ci][0]; ci++; }
+    times[k] = dts + (ci < ctE.length ? ctE[ci][1] : 0);
+  }
+  // 2) 编辑列表：把媒体时间换算为呈现时间（只处理最常见的“起始偏移 / 空编辑”）
+  var delay = 0, shift = 0, edts = kid(b, tr.trak, 'edts'), elst = edts && kid(b, edts, 'elst');
+  if (elst) {
+    var ev = b[elst.s], ec = u32be(b, elst.s + 4), pos = elst.s + 8, mt0 = null;
+    for (var x = 0; x < Math.min(ec, 2); x++) {
+      var segd, mtm;
+      if (ev === 1) { segd = u64be(b, pos); mtm = u32be(b, pos + 8) === 0xffffffff ? -1 : u64be(b, pos + 8); pos += 20; }
+      else { segd = u32be(b, pos); mtm = u32be(b, pos + 4) | 0; pos += 12; }
+      if (mtm === -1) delay += segd / mts; else { mt0 = mtm; break; }
+    }
+    if (mt0 != null) shift = mt0;
+  }
+  // 3) 字节偏移：stsc / stco / stsz
+  var cOffs = function (i2) { return co64 ? u64be(b, co64.s + 8 + i2 * 8) : u32be(b, stco.s + 8 + i2 * 4); };
+  var nChunks = u32be(b, (co64 || stco).s + 4), scc = u32be(b, stsc.s + 4);
+  var runs = []; for (var r1 = 0; r1 < scc; r1++) runs.push([u32be(b, stsc.s + 8 + r1 * 12), u32be(b, stsc.s + 12 + r1 * 12)]);
+  var sizeOf = function (n) { return uniform || u32be(b, stsz.s + 12 + (n - 1) * 4); };
+  var kf = [], chunk = 1, first = 1, ri = 0;
+  for (var j = 0; j < syncs.length; j++) {
+    var s = syncs[j];
+    for (;;) { // 找到包含样本 s 的块
+      while (ri + 1 < runs.length && runs[ri + 1][0] <= chunk) ri++;
+      var spc = runs[ri][1];
+      if (s < first + spc || chunk >= nChunks) break;
+      first += spc; chunk++;
+    }
+    var off2 = cOffs(chunk - 1);
+    for (var n2 = first; n2 < s; n2++) off2 += sizeOf(n2);
+    var t = Math.max(0, (times[j] - shift) / ts + delay);
+    kf.push([+t.toFixed(3), off2]);
+  }
+  kf.sort(function (p, q2) { return p[0] - q2[0]; });
+  res.kf = kf;
+  return res;
+}
 /* ================= 缩略图 =================
- * 在浏览器里生成：图片缩放、视频取第一帧、音频读取内嵌封面（mp3 / flac / m4a）。
- * 生成结果缓存在本设备的 IndexedDB 中（文件 ID 不会变化内容，因此长期有效），只为进入可视区域的条目生成。 */
-var THUMB_SIZE = 128;
+ * 在浏览器里生成：图片缩放、视频取帧、音频读取内嵌封面（mp3 / flac / m4a）。
+ *
+ * 分级：32px（即时模糊预览，data: URL，列表打开时一次性批量读取）、128px（列表默认）、256px（高清，只在预览时按需生成）。
+ *       一次解码同时产出 32 + 128，不会为了多个尺寸重复下载或解码。
+ * 缓存：IndexedDB（v2）。键 = 文件ID | 文件大小 | 级别 | 算法版本，文件内容变化 / 算法升级都会自动失效；
+ *       总量上限 64MB，按“最近使用时间”淘汰；读写合并成批，不在每个条目上单独开事务。
+ * 调度：按设备内存 / CPU / 网络动态决定并发（1–6），可视区域优先，向滚动方向预取，
+ *       离开视口且尚未开始的任务会被取消，同一个文件同一时间只有一个任务，视频任务不会占满所有槽位。 */
+var THUMB_VER = 2; // 缩略图格式 / 算法版本：变更后旧缓存自动失效
+var THUMB_LVL = { s: 32, m: 128, l: 256 };
 var THUMB_MAX_IMG = 25 * 1024 * 1024; // 超过此大小的图片不生成缩略图（避免下载过多数据）
-var THUMB_URLS = {}; // 文件ID -> blob: 地址（'' 表示该文件没有缩略图）
+var THUMB_CAP = 64 * 1024 * 1024; // IndexedDB 缓存总量上限
+var THUMB_Q = 0.8; // WebP 质量
+var THUMB_URL_MAX = 300; // 内存中同时保留的 blob: 地址数量
+var THUMB_URLS = {}; // 文件ID -> blob: 地址（128px；'' 表示该文件没有缩略图）
+var THUMB_TINY = {}; // 文件ID -> data: 地址（32px）
 var THUMB_FAIL = {}; // 本次访问中临时失败的文件ID，避免反复重试
-var TH = { io: null, q: [], run: 0, max: 3 };
-var TDB = null;
+var THUMB_ORDER = [];
+var GPM = { thumb: { jobs: 0, genMs: 0, decodeMs: 0, decodeN: 0, hit: 0, tinyHit: 0, miss: 0, fail: 0, perm: 0, netBytes: 0, byKind: {} }, media: {}, marks: {} };
+/** 简单的性能记录：供“设置 → 存储 → 性能诊断”查看，也可以在控制台读取 window.GPM */
+function gpMark(name) { GPM.marks[name] = performance.now(); }
+function gpSpan(from, to) { return GPM.marks[to] && GPM.marks[from] ? Math.round(GPM.marks[to] - GPM.marks[from]) : null; }
+try { window.GPM = GPM; } catch (e) {}
+
+/* ---------- 设备能力 ---------- */
+var DEV = (function () {
+  var n = navigator, c = n.connection || n.mozConnection || {};
+  var mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(n.userAgent) || (n.userAgentData && n.userAgentData.mobile) === true;
+  return { mem: n.deviceMemory || 0, cores: n.hardwareConcurrency || 4, mobile: mobile, save: !!c.saveData, eff: c.effectiveType || '' };
+})();
+function devMem() { return DEV.mem || (DEV.mobile ? 3 : 4); } // 没有 deviceMemory（Safari / Firefox）时按“普通设备”估计
+function thumbBaseConc() {
+  var m = devMem(), n;
+  if (m <= 2) n = 1; // 低内存：一次只处理一张
+  else if (m <= 4) n = DEV.mobile ? 2 : 3;
+  else if (m >= 8 && DEV.cores >= 8) n = 6; // 高性能
+  else n = DEV.mobile ? 3 : 4;
+  n = Math.min(n, Math.max(1, DEV.cores - 1));
+  if (DEV.save || /(^|-)(2g|3g)$/.test(DEV.eff)) n = Math.min(n, 2);
+  return Math.max(1, n);
+}
+/** 单张图片允许的最大像素数：超过则不解码（防止 OOM）。RGBA 解码后约 4 字节 / 像素 */
+function thumbMaxPixels() { var m = devMem(); return m <= 2 ? 24e6 : (m <= 4 ? 64e6 : 144e6); }
+function memRatio() { var pm = window.performance && performance.memory; return pm && pm.jsHeapSizeLimit ? pm.usedJSHeapSize / pm.jsHeapSizeLimit : 0; }
+var WEBP_OK = (function () { // Safari 的 canvas 不能编码 WebP（会悄悄返回 PNG）：检测后改用 JPEG
+  try { var c = document.createElement('canvas'); c.width = c.height = 1; return c.toDataURL('image/webp').indexOf('data:image/webp') === 0; } catch (e) { return false; }
+})();
+
+/* ---------- IndexedDB（v2） ---------- */
+var TDB = null, idbBytes = 0, tEvicting = false, tInited = false;
 function tdb() {
   if (!TDB) TDB = new Promise(function (res) {
     try {
-      var r = indexedDB.open('gitpan-thumbs', 1);
-      r.onupgradeneeded = function () { r.result.createObjectStore('t'); };
-      r.onsuccess = function () { res(r.result); };
-      r.onerror = function () { res(null); };
+      var r = indexedDB.open('gitpan-thumbs', 2);
+      r.onupgradeneeded = function () {
+        var db = r.result;
+        if (!db.objectStoreNames.contains('t')) db.createObjectStore('t'); // v1 的旧记录：保留，首次命中时迁移
+        if (!db.objectStoreNames.contains('th')) db.createObjectStore('th', { keyPath: 'k' }).createIndex('a', 'a');
+        if (!db.objectStoreNames.contains('kf')) db.createObjectStore('kf'); // MP4 关键帧索引（轻量 JSON）
+      };
+      r.onsuccess = function () { var db = r.result; db.onversionchange = function () { db.close(); TDB = null; }; res(db); };
+      r.onerror = r.onblocked = function () { res(null); };
     } catch (e) { res(null); }
   });
   return TDB;
 }
-function tReq(mode, fn) {
+var rdQ = [], rdPending = false;
+/** 读取（同一个 tick 内的多次读取合并为一个事务） */
+function tGet(k) {
+  return new Promise(function (res) {
+    rdQ.push({ k: k, res: res });
+    if (!rdPending) { rdPending = true; Promise.resolve().then(flushReads); }
+  });
+}
+function flushReads() {
+  rdPending = false;
+  var q = rdQ; rdQ = [];
+  tdb().then(function (db) {
+    var fail = function () { q.forEach(function (j) { j.res(undefined); }); };
+    if (!db) { fail(); return; }
+    try {
+      var tx = db.transaction('th', 'readonly'), st = tx.objectStore('th');
+      q.forEach(function (j) { var r = st.get(j.k); r.onsuccess = function () { j.res(r.result); }; r.onerror = function () { j.res(undefined); }; });
+      tx.onabort = tx.onerror = fail;
+    } catch (e) { fail(); }
+  });
+}
+var wrQ = [], wrTimer = 0;
+/** 写入（合并成批，400ms 内的写入共用一个事务） */
+function tPut(rec) {
+  wrQ.push(rec);
+  if (!wrTimer) wrTimer = setTimeout(flushWrites, 400);
+}
+function flushWrites() {
+  wrTimer = 0;
+  var q = wrQ; wrQ = [];
+  if (!q.length) return;
+  tdb().then(function (db) {
+    if (!db) return;
+    try {
+      var tx = db.transaction('th', 'readwrite'), st = tx.objectStore('th');
+      q.forEach(function (r) { st.put(r); idbBytes += r.z || 0; });
+      tx.oncomplete = function () { if (idbBytes > THUMB_CAP) tEvict(false); };
+      tx.onerror = tx.onabort = function () { tEvict(true); }; // 多半是配额不足：清掉一半最久未用的
+    } catch (e) { tEvict(true); }
+  });
+}
+/** LRU：按最近使用时间从旧到新删除，直到总量 ≤ 80%（配额不足时 ≤ 50%） */
+function tEvict(force) {
+  if (tEvicting) return;
+  tdb().then(function (db) {
+    if (!db || tEvicting) return;
+    tEvicting = true;
+    try {
+      var tx = db.transaction('th', 'readwrite'), st = tx.objectStore('th'), total = 0, recs = [];
+      st.index('a').openCursor().onsuccess = function (ev) {
+        var c = ev.target.result;
+        if (c) { recs.push([c.value.k, c.value.z || 0]); total += c.value.z || 0; c.continue(); return; }
+        var target = THUMB_CAP * (force ? 0.5 : 0.8);
+        for (var i = 0; i < recs.length && total > target; i++) { st.delete(recs[i][0]); total -= recs[i][1]; }
+        idbBytes = total;
+      };
+      tx.oncomplete = tx.onerror = tx.onabort = function () { tEvicting = false; };
+    } catch (e) { tEvicting = false; }
+  });
+}
+/** 统计当前缓存用量（也用于在启动后做一次容量检查） */
+function tUsage() {
   return tdb().then(function (db) {
-    if (!db) return undefined;
+    if (!db) return { bytes: 0, count: 0 };
     return new Promise(function (res) {
       try {
-        var tx = db.transaction('t', mode), rq = fn(tx.objectStore('t'));
-        tx.oncomplete = function () { res(rq && rq.result); };
+        var tx = db.transaction('th', 'readonly'), total = 0, n = 0;
+        tx.objectStore('th').openCursor().onsuccess = function (ev) {
+          var c = ev.target.result;
+          if (c) { total += c.value.z || 0; n++; c.continue(); }
+        };
+        tx.oncomplete = function () { idbBytes = total; res({ bytes: total, count: n }); };
+        tx.onerror = tx.onabort = function () { res({ bytes: 0, count: 0 }); };
+      } catch (e) { res({ bytes: 0, count: 0 }); }
+    });
+  });
+}
+function tInit() {
+  if (tInited) return;
+  tInited = true;
+  tUsage().then(function (u) { if (u.bytes > THUMB_CAP) tEvict(false); });
+}
+function tClear() {
+  return tdb().then(function (db) {
+    if (!db) return;
+    return new Promise(function (res) {
+      try {
+        var tx = db.transaction(['th', 't', 'kf'], 'readwrite');
+        ['th', 't', 'kf'].forEach(function (n) { tx.objectStore(n).clear(); });
+        tx.oncomplete = tx.onerror = tx.onabort = function () { idbBytes = 0; res(); };
+      } catch (e) { res(); }
+    });
+  });
+}
+function tLegacy(id) { // v1 的旧缩略图（键 = 文件ID）。文件ID 的内容不可变，所以仍然有效
+  return tdb().then(function (db) {
+    if (!db || !db.objectStoreNames.contains('t')) return undefined;
+    return new Promise(function (res) {
+      try {
+        var tx = db.transaction('t', 'readonly'), r = tx.objectStore('t').get(id);
+        tx.oncomplete = function () { res(r.result); };
         tx.onerror = tx.onabort = function () { res(undefined); };
       } catch (e) { res(undefined); }
     });
   });
 }
-function tGet(id) { return tReq('readonly', function (st) { return st.get(id); }); }
-function tPut(id, val) { return tReq('readwrite', function (st) { return st.put(val, id); }); }
-function tClear() { return tReq('readwrite', function (st) { return st.clear(); }); }
-function thumbReset() {
-  Object.keys(THUMB_URLS).forEach(function (k) { if (THUMB_URLS[k]) URL.revokeObjectURL(THUMB_URLS[k]); });
-  THUMB_URLS = {}; THUMB_FAIL = {};
+function tDelLegacy(id) { tdb().then(function (db) { try { if (db && db.objectStoreNames.contains('t')) db.transaction('t', 'readwrite').objectStore('t').delete(id); } catch (e) {} }); }
+function tk(it, lvl) { return it.id + '|' + it.s + '|' + lvl + '|' + THUMB_VER; } // 缓存键：文件 ID + 大小 + 级别 + 算法版本
+/** 读取某一级缩略图记录；null = 没有。负缓存（“没有缩略图”）14 天后过期，以便浏览器升级后重试。 */
+async function thumbRead(it, lvl) {
+  var rec = await tGet(tk(it, lvl)), now = Date.now();
+  if (rec) {
+    if (rec.n) return rec.exp > now ? rec : null;
+    if (rec.b) {
+      if (now - rec.a > 3600e3) { rec.a = now; tPut(rec); } // 最多每小时更新一次“最近使用时间”，避免频繁写入
+      return rec;
+    }
+  }
+  if (lvl === 'm') { // 迁移 v1 记录
+    var old = await tLegacy(it.id);
+    if (old && 'b' in old) {
+      var r2 = old.b ? { k: tk(it, 'm'), id: it.id, lvl: 'm', b: old.b, z: old.b.size, a: now, c: old.t || now } : { k: tk(it, 'm'), id: it.id, lvl: 'm', b: null, n: 1, exp: now + 14 * 864e5, z: 0, a: now, c: now };
+      tPut(r2); tDelLegacy(it.id);
+      return r2.n ? null : r2;
+    }
+  }
+  return null;
 }
 
 function thumbable(name) { var t = ftype(name); return t === 'img' || t === 'video' || t === 'audio'; }
 function extOf(n) { var i = n.lastIndexOf('.'); return i < 0 ? '' : n.slice(i + 1).toLowerCase(); }
-function perm(msg) { var e = new Error(msg); e.perm = true; return e; } // 确定性失败（无封面 / 无法解码），会被缓存
-/* 居中裁成正方形并缩小到 THUMB_SIZE */
-function toThumb(src, sw, sh) {
-  return new Promise(function (res, rej) {
-    if (!sw || !sh) { rej(perm('尺寸无效')); return; }
-    var c = document.createElement('canvas'); c.width = c.height = THUMB_SIZE;
-    var g = c.getContext('2d'), k = Math.max(THUMB_SIZE / sw, THUMB_SIZE / sh), w = sw * k, h = sh * k;
-    g.imageSmoothingQuality = 'high';
-    g.drawImage(src, (THUMB_SIZE - w) / 2, (THUMB_SIZE - h) / 2, w, h);
-    c.toBlob(function (b) { b ? res(b) : rej(new Error('缩略图生成失败')); }, 'image/webp', 0.82);
-  });
-}
-function loadImg(blob) {
+function perm(msg) { var e = new Error(msg); e.perm = true; return e; } // 确定性失败（无封面 / 无法解码 / 过大），会写入负缓存
+
+/* ---------- 解码与绘制 ---------- */
+function loadImg(blob) { // 降级路径：<img> 解码（SVG、不支持 createImageBitmap 的浏览器）
   return new Promise(function (res, rej) {
     var u = URL.createObjectURL(blob), im = new Image();
     im.onload = function () { URL.revokeObjectURL(u); res(im); };
@@ -2781,248 +3891,512 @@ function loadImg(blob) {
     im.src = u;
   });
 }
-async function imgThumb(name, src) {
-  var blob, sz = src.file ? src.file.size : src.size;
+/**
+ * 解码图片，尽量在解码阶段就缩小到“短边 256px”：
+ *  - 宽高来自文件头（probeImage），保持宽高比，不会拉伸；
+ *  - 带 EXIF 旋转（方向 > 1）的图片不使用解码缩放（不同浏览器对“先旋转还是先缩放”的实现不一致），
+ *    改为 imageOrientation: from-image 解码后在 canvas 上缩放——这类图片很少，且已受像素上限保护；
+ *  - 缩放后的宽高比与文件头不符（浏览器忽略 / 错误处理了缩放选项）→ 丢弃并重新解码；
+ *  - createImageBitmap 失败 → 不带选项重试 → 再降级为 <img>。
+ * 注意：“解码阶段缩放”是否真的避免完整解码取决于浏览器和图片格式，能保证的只有：不会同时持有完整位图和缩放位图。
+ */
+async function decodeScaled(blob, probe, ext) {
+  var MIN = 256, t0 = performance.now(), out = null, bmp;
+  function wrap(b) { return { img: b, w: b.width, h: b.height, close: function () { try { b.close(); } catch (e) {} } }; }
+  if (ext !== 'svg' && typeof createImageBitmap === 'function') {
+    try {
+      var o = { imageOrientation: 'from-image' }, rotated = probe && probe.o > 1;
+      if (!rotated && probe && probe.w && probe.h) {
+        var k = Math.max(MIN / probe.w, MIN / probe.h);
+        if (k < 1) {
+          o.resizeWidth = Math.max(1, Math.round(probe.w * k));
+          o.resizeHeight = Math.max(1, Math.round(probe.h * k));
+          o.resizeQuality = probe.w * probe.h > 4e6 ? 'medium' : 'high';
+        }
+      }
+      bmp = await createImageBitmap(blob, o);
+      if (o.resizeWidth) {
+        var want = probe.w / probe.h, got = bmp.width / bmp.height;
+        if (Math.abs(got - want) > 0.03 * want) { bmp.close(); bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }); }
+      }
+      out = wrap(bmp);
+    } catch (e) {
+      try { out = wrap(await createImageBitmap(blob)); } catch (e2) { out = null; }
+    }
+  }
+  if (!out) { var im = await loadImg(blob); out = { img: im, w: im.naturalWidth || 256, h: im.naturalHeight || 256, close: function () { im.removeAttribute('src'); } }; }
+  GPM.thumb.decodeMs += performance.now() - t0; GPM.thumb.decodeN++;
+  return out;
+}
+function mkCanvas(w, h) {
+  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+  var c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+}
+/** 居中裁成正方形（cover），不拉伸 */
+function coverDraw(img, sw, sh, S) {
+  if (!sw || !sh) throw perm('尺寸无效');
+  var c = mkCanvas(S, S), g = c.getContext('2d');
+  if (!WEBP_OK) { g.fillStyle = '#fff'; g.fillRect(0, 0, S, S); } // JPEG 没有透明通道
+  g.imageSmoothingQuality = 'high';
+  var k = Math.max(S / sw, S / sh), w = sw * k, h = sh * k;
+  g.drawImage(img, (S - w) / 2, (S - h) / 2, w, h);
+  return c;
+}
+function encodeCanvas(c, q) {
+  var type = WEBP_OK ? 'image/webp' : 'image/jpeg';
+  if (c.convertToBlob) return c.convertToBlob({ type: type, quality: q });
+  return new Promise(function (res, rej) { c.toBlob(function (b) { b ? res(b) : rej(new Error('缩略图编码失败')); }, type, q); });
+}
+function blobToDataURL(b) {
+  return new Promise(function (res) { var r = new FileReader(); r.onload = function () { res(String(r.result)); }; r.onerror = function () { res(''); }; r.readAsDataURL(b); });
+}
+/** 从同一个解码结果产出多个级别：默认 32 + 128；want.l 为真时再加 256 */
+async function makeLevels(img, sw, sh, want) {
+  want = want || {};
+  var out = {}, c128 = coverDraw(img, sw, sh, THUMB_LVL.m);
+  out.m = await encodeCanvas(c128, THUMB_Q);
+  var c32 = mkCanvas(THUMB_LVL.s, THUMB_LVL.s), g = c32.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(c128, 0, 0, THUMB_LVL.s, THUMB_LVL.s);
+  out.u = await blobToDataURL(await encodeCanvas(c32, 0.6));
+  if (want.l) out.l = await encodeCanvas(coverDraw(img, sw, sh, THUMB_LVL.l), THUMB_Q);
+  return out;
+}
+
+/* ---------- 图片 ---------- */
+async function imgThumb(name, src, sig, want) {
+  var ext = extOf(name), sz = src.file ? src.file.size : src.size;
   if (sz > THUMB_MAX_IMG) throw perm('图片过大');
+  var buf = null, head, probe = null, blob;
+  if (ext !== 'svg') {
+    // ≤ 8MB 的图片一次 Range 读完（经过 Worker 块缓存），头部直接从同一份数据里取，不额外请求
+    if (src.file) head = await fetchBytes(src, 0, 131072, sig);
+    else if (sz <= 8 * 1024 * 1024) { buf = await fetchBytes(src, 0, sz, sig); head = buf.subarray(0, 131072); GPM.thumb.netBytes += buf.length; }
+    else { head = await fetchBytes(src, 0, 131072, sig); GPM.thumb.netBytes += head.length; }
+    if (head.length < 8) throw perm('文件为空或无法读取');
+    probe = probeImage(head);
+    if (probe && probe.w && probe.h && probe.w * probe.h > thumbMaxPixels()) throw perm('图片分辨率过大（' + probe.w + '×' + probe.h + '）');
+  }
   if (src.file) blob = src.file;
+  else if (buf) blob = new Blob([buf]);
   else {
-    var r = await fetch(src.url, { credentials: 'same-origin' });
+    var r = await fetch(src.url, { credentials: 'same-origin', signal: sig });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     blob = await r.blob();
+    GPM.thumb.netBytes += blob.size;
   }
-  if (extOf(name) === 'svg') blob = new Blob([blob], { type: 'image/svg+xml' });
-  var im = await loadImg(blob);
-  return toThumb(im, im.naturalWidth || 256, im.naturalHeight || 256);
+  if (ext === 'svg') blob = new Blob([blob], { type: 'image/svg+xml' });
+  var d = await decodeScaled(blob, probe, ext);
+  try { return await makeLevels(d.img, d.w, d.h, want); } finally { d.close(); }
 }
-/* 视频：只加载到第一帧就停止下载 */
-function videoThumb(src) {
+
+/* ---------- 视频 ---------- */
+var VMIME = { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg', mov: 'video/quicktime', mkv: 'video/x-matroska', avi: 'video/x-msvideo' };
+/**
+ * 取视频的某一帧（frac = 0 为第一帧，否则为时长的 frac 位置）。
+ * preload = metadata（不会预读大量数据），loadedmetadata 之后 seek 到目标时间，seeked 后绘制；
+ * 30 秒超时；无论成功失败都会 pause + 清空 src + load()，释放解码器与网络连接。
+ * 是否支持由浏览器决定：先用 canPlayType 判断容器，再看 <video> 的 error（解码失败 → 默认封面，不拖住队列）。
+ */
+function videoThumb(name, src, frac, sig, want) {
   return new Promise(function (res, rej) {
-    var v = document.createElement('video'), url = src.file ? URL.createObjectURL(src.file) : src.url;
-    var done = false, tm, seekTm;
-    v.muted = true; v.preload = 'auto'; v.playsInline = true; v.setAttribute('playsinline', '');
-    function fin(err, blob) {
-      if (done) return; done = true; clearTimeout(tm); clearTimeout(seekTm);
-      v.onloadeddata = v.onloadedmetadata = v.onseeked = v.onerror = null;
+    var ext = extOf(name), mime = VMIME[ext] || 'video/mp4';
+    var probe = document.createElement('video');
+    var cp = probe.canPlayType ? probe.canPlayType(mime) : 'maybe';
+    // 浏览器明确不支持该容器：直接用默认封面，不发任何请求（MKV / MOV 的 canPlayType 不总是准确，仍然尝试一次）
+    if (!cp && ext !== 'mkv' && ext !== 'mov') { rej(perm('浏览器不支持该视频格式')); return; }
+    var v = probe, url = src.file ? URL.createObjectURL(src.file) : src.url, done = false, tm, seekTm;
+    v.muted = true; v.defaultMuted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'metadata';
+    function fin(err, val) {
+      if (done) return;
+      done = true; clearTimeout(tm); clearTimeout(seekTm);
+      v.onloadedmetadata = v.onloadeddata = v.onseeked = v.onerror = null;
+      if (sig) sig.removeEventListener('abort', onAbort);
       try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
       if (src.file) URL.revokeObjectURL(url);
-      if (err) rej(err); else res(blob);
+      if (err) rej(err); else res(val);
     }
+    function onAbort() { fin(new Error('已取消')); }
     function grab() {
       if (done) return;
-      if (!v.videoWidth) { fin(perm('没有视频画面')); return; }
-      toThumb(v, v.videoWidth, v.videoHeight).then(function (b) { fin(null, b); }, function (e) { fin(e); });
+      if (!v.videoWidth || !v.videoHeight) { fin(perm('没有视频画面')); return; }
+      try { makeLevels(v, v.videoWidth, v.videoHeight, want).then(function (o) { fin(null, o); }, fin); } catch (e) { fin(e); }
     }
+    if (sig) { if (sig.aborted) { fin(new Error('已取消')); return; } sig.addEventListener('abort', onAbort); }
     tm = setTimeout(function () { fin(new Error('视频加载超时')); }, 30000);
-    v.onerror = function () { fin(perm('浏览器无法解码该视频')); };
-    v.onloadeddata = function () { setTimeout(grab, 40); };
+    v.onerror = function () {
+      var c = v.error && v.error.code; // 3 = 解码错误，4 = 格式不支持 → 确定性失败；1 / 2 = 中止 / 网络 → 临时失败
+      fin(c === 3 || c === 4 ? perm('浏览器无法解码该视频') : new Error('视频加载失败'));
+    };
     v.onloadedmetadata = function () {
-      // 部分浏览器（如 iOS Safari）不会自动加载首帧：稍后手动定位到开头触发解码
-      seekTm = setTimeout(function () { if (!done && v.readyState < 2) { v.onseeked = grab; try { v.currentTime = 0.01; } catch (e) {} } }, 1500);
+      var dur = isFinite(v.duration) ? v.duration : 0;
+      var t = frac ? Math.max(0.05, dur * frac) : Math.min(0.05, dur / 2 || 0.05);
+      v.onseeked = function () { if (v.readyState >= 2) grab(); else v.onloadeddata = grab; };
+      try { v.currentTime = t; } catch (e) { fin(new Error('无法定位视频')); return; }
+      // 极少数浏览器（部分 iOS 版本）不触发 seeked：readyState 已就绪时直接取帧
+      seekTm = setTimeout(function () { if (!done && v.readyState >= 2) grab(); }, 4000);
     };
     v.src = url;
   });
 }
-/* 按偏移读取文件的一段字节：本地 File 直接切片，远程文件用 Range 请求（只下载需要的部分） */
-function rangeReader(src) {
-  return async function (off, len) {
-    if (src.file) return new Uint8Array(await src.file.slice(off, off + len).arrayBuffer());
-    var r = await fetch(src.url, { credentials: 'same-origin', headers: { Range: 'bytes=' + off + '-' + (off + len - 1) } });
-    if (r.status === 416) return new Uint8Array(0);
-    if (r.status !== 206 && r.status !== 200) throw new Error('HTTP ' + r.status);
-    var b = new Uint8Array(await r.arrayBuffer());
-    return r.status === 200 ? b.subarray(off, off + len) : b;
-  };
+
+/* ---------- 音频封面（mp3 / flac / m4a，解析逻辑见上方“二进制解析”） ---------- */
+var AUDIO_COVER_EXT = { mp3: 1, flac: 1, m4a: 1, m4b: 1, aac: 1 };
+async function audioThumb(name, src, sig, want) {
+  var ext = extOf(name), size = src.file ? src.file.size : src.size;
+  if (!AUDIO_COVER_EXT[ext]) throw perm('该音频格式不支持读取封面');
+  var rd = bufReader(src, sig);
+  var raw = await audioCover(rd, size, ext);
+  if (!raw || raw.length < 16) throw perm('没有封面');
+  if (raw.length > COVER_MAX) throw perm('封面过大');
+  var probe = probeImage(raw.subarray(0, 131072));
+  if (probe && probe.w && probe.h && probe.w * probe.h > thumbMaxPixels()) throw perm('封面分辨率过大');
+  var d = await decodeScaled(new Blob([raw], { type: coverMime(raw) }), probe, '');
+  try { return await makeLevels(d.img, d.w, d.h, want); } finally { d.close(); }
 }
-function u32be(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
-function synch(b, o) { return (b[o] & 127) * 2097152 + (b[o + 1] & 127) * 16384 + (b[o + 2] & 127) * 128 + (b[o + 3] & 127); }
-function latin(b, s, e) { var t = ''; for (var i = s; i < e && i < b.length; i++) t += String.fromCharCode(b[i]); return t; }
-function parseApic(f, v22) {
-  var enc = f[0], i = 1, type;
-  if (v22) i += 3; else { while (i < f.length && f[i] !== 0) i++; i++; }
-  type = f[i]; i++;
-  if (enc === 1 || enc === 2) { while (i + 1 < f.length && !(f[i] === 0 && f[i + 1] === 0)) i += 2; i += 2; }
-  else { while (i < f.length && f[i] !== 0) i++; i++; }
-  if (i >= f.length) return null;
-  return { type: type, data: f.subarray(i) };
+function makeThumb(name, src, sig, want) {
+  var t = ftype(name);
+  if (t === 'img') return imgThumb(name, src, sig, want);
+  if (t === 'video') return videoThumb(name, src, 0, sig, want);
+  if (t === 'audio') return audioThumb(name, src, sig, want);
+  return Promise.reject(perm('类型不支持'));
 }
-/* MP3：ID3v2 的 APIC（v2.2 为 PIC）帧 */
-async function id3Cover(rd) {
-  var h = await rd(0, 10);
-  if (h.length < 10 || latin(h, 0, 3) !== 'ID3') return null;
-  var ver = h[3], flags = h[5], size = synch(h, 6);
-  if (size < 10 || size > 16 * 1024 * 1024) return null;
-  var d = await rd(10, size);
-  if (flags & 0x80) {
-    var o = [], k;
-    for (k = 0; k < d.length; k++) { o.push(d[k]); if (d[k] === 0xff && d[k + 1] === 0) k++; }
-    d = Uint8Array.from(o);
+
+/* ---------- 显示 ---------- */
+function thumbSet(id, blob) {
+  if (THUMB_URLS[id]) URL.revokeObjectURL(THUMB_URLS[id]);
+  THUMB_URLS[id] = blob ? URL.createObjectURL(blob) : '';
+  THUMB_ORDER.push(id);
+  while (THUMB_ORDER.length > THUMB_URL_MAX) { // 限制同时存在的 blob: 地址数量；被回收的下次需要时会从 IndexedDB 重新读取
+    var old = THUMB_ORDER.shift();
+    if (THUMB_URLS[old]) URL.revokeObjectURL(THUMB_URLS[old]);
+    delete THUMB_URLS[old];
   }
-  var p = 0, best = null, idLen = ver === 2 ? 3 : 4, hdLen = ver === 2 ? 6 : 10;
-  if (flags & 0x40) p = ver === 4 ? synch(d, 0) : u32be(d, 0) + 4;
-  while (p + hdLen <= d.length) {
-    if (d[p] === 0) break;
-    var id = latin(d, p, p + idLen), fs;
-    if (ver === 2) fs = (d[p + 3] << 16) | (d[p + 4] << 8) | d[p + 5];
-    else if (ver === 4) fs = synch(d, p + 4);
-    else fs = u32be(d, p + 4);
-    var s = p + hdLen, e = s + fs;
-    if (fs <= 0 || e > d.length) break;
-    if (id === 'APIC' || id === 'PIC') {
-      var pic = parseApic(d.subarray(s, e), ver === 2);
-      if (pic && (!best || (pic.type === 3 && best.type !== 3))) best = pic;
-      if (best && best.type === 3) break;
-    }
-    p = e;
-  }
-  return best ? best.data : null;
 }
-/* FLAC：METADATA_BLOCK_PICTURE（块类型 6） */
-async function flacCover(rd) {
-  var h = await rd(0, 4);
-  if (h.length < 4 || latin(h, 0, 4) !== 'fLaC') return null;
-  var off = 4, best = null;
-  for (var n = 0; n < 64; n++) {
-    var b = await rd(off, 4);
-    if (b.length < 4) break;
-    var type = b[0] & 0x7f, last = b[0] & 0x80, len = (b[1] << 16) | (b[2] << 8) | b[3];
-    if (type === 6 && len > 32 && len < 16 * 1024 * 1024) {
-      var d = await rd(off + 4, len);
-      var pt = u32be(d, 0), p = 8 + u32be(d, 4);
-      p += 4 + u32be(d, p); // 描述
-      p += 16; // 宽、高、色深、颜色数
-      var dl = u32be(d, p); p += 4;
-      var img = d.subarray(p, p + dl);
-      if (img.length > 16 && (!best || pt === 3)) best = img;
-      if (pt === 3 && best) break;
-    }
-    if (last) break;
-    off += 4 + len;
+function thumbReset() {
+  Object.keys(THUMB_URLS).forEach(function (k) { if (THUMB_URLS[k]) URL.revokeObjectURL(THUMB_URLS[k]); });
+  THUMB_URLS = {}; THUMB_TINY = {}; THUMB_FAIL = {}; THUMB_ORDER = [];
+}
+function thumbBadge(fi, it) { if (ftype(it.n) === 'video') fi.appendChild(el('span', { class: 'vb' }, icon('play'))); }
+function thumbApply(fi, it) {
+  var u = THUMB_URLS[it.id];
+  if (!u || !fi.isConnected) return;
+  var im = el('img', { alt: '', draggable: 'false' });
+  im.onload = function () { fi.innerHTML = ''; fi.classList.add('th'); fi.classList.remove('tn'); fi.appendChild(im); thumbBadge(fi, it); };
+  im.onerror = function () { delete THUMB_URLS[it.id]; }; // blob: 地址已被回收：下次从缓存重新读取
+  im.src = u;
+}
+function thumbTinyApply(fi, it) { // 32px 模糊预览（data: URL，立即可显示）
+  var u = THUMB_TINY[it.id];
+  if (!u || !fi.isConnected || (fi.classList.contains('th') && !fi.classList.contains('tn'))) return;
+  fi.innerHTML = ''; fi.classList.add('th', 'tn');
+  fi.appendChild(el('img', { alt: '', draggable: 'false', src: u }));
+  thumbBadge(fi, it);
+}
+/** 一个事务批量读取整个列表的 32px 预览 */
+function thumbTinyBatch(list) {
+  var todo = list.filter(function (x) { return THUMB_URLS[x.it.id] === undefined && !THUMB_TINY[x.it.id]; });
+  Promise.all(todo.map(function (x) { return tGet(tk(x.it, 's')); })).then(function (recs) {
+    recs.forEach(function (r, i) {
+      if (r && r.u) { THUMB_TINY[todo[i].it.id] = r.u; GPM.thumb.tinyHit++; thumbTinyApply(todo[i].fi, todo[i].it); }
+    });
+  });
+}
+
+/* ---------- 调度器 ---------- */
+var TH = { io: null, near: null, jobs: new Map(), q: [], run: 0, vrun: 0, base: 0, max: 1, pen: 0, penAt: 0, dir: 1, lastY: 0, seq: 0, scrollBound: false, swLow: false };
+var KIND_W = { img: 0, audio: 1, video: 2 }; // 资源优先级：图片 > 音频封面 > 视频取帧
+/** 动态调整并发：内存压力（Chrome 可读 JS 堆占比）或连续失败时降低，平静 20 秒后恢复 */
+function thumbTune() {
+  if (!TH.base) TH.base = thumbBaseConc();
+  var max = TH.base, r = memRatio();
+  if (r > 0.9) max = 1; else if (r > 0.75) max = Math.max(1, Math.floor(TH.base / 2));
+  if (TH.pen && Date.now() - TH.penAt > 20000) TH.pen = 0;
+  max = Math.max(1, max - TH.pen);
+  TH.max = max;
+  // 页面内存吃紧时，同时通知 Service Worker 把媒体缓存压到 16MB
+  if (r > 0.8 && !TH.swLow) { TH.swLow = true; swPost({ t: 'cfg', cap: 16 * 1048576 }); }
+  else if (r && r < 0.6 && TH.swLow) { TH.swLow = false; swPost({ t: 'cfg', cap: mediaProfile().cap }); }
+}
+function thumbPenalty(err) {
+  var msg = String((err && (err.name + ' ' + err.message)) || '');
+  if (/RangeError|memory|Quota|allocation/i.test(msg)) { TH.pen = Math.min(TH.base - 1, TH.pen + 1); TH.penAt = Date.now(); }
+}
+function thumbAlive(j) { return j.local || j.fis.some(function (f) { return f.isConnected && f._far !== false; }); }
+function thumbScore(j, H) {
+  var s = KIND_W[j.kind] * 60;
+  if (j.local) return 900 + s; // 刚上传完用本地文件生成：不占网络，放在可视内容之后
+  var near = false, d = 1e5;
+  for (var i = 0; i < j.fis.length; i++) {
+    var f = j.fis[i];
+    if (!f.isConnected) continue;
+    if (f._near) near = true;
+    var r = f.getBoundingClientRect(), dd = r.top > H ? r.top - H : (r.bottom < 0 ? -r.bottom : 0);
+    if ((r.top > H && TH.dir < 0) || (r.bottom < 0 && TH.dir > 0)) dd *= 2; // 在滚动方向的“后面”：优先级更低
+    d = Math.min(d, dd);
   }
+  return (near ? 0 : 1000) + s + d / 10;
+}
+function thumbPick() {
+  var best = null, bs = Infinity, H = window.innerHeight || 800, vcap = TH.max >= 4 ? 2 : 1;
+  for (var i = TH.q.length - 1; i >= 0; i--) {
+    var j = TH.q[i];
+    if (j.cancelled || !thumbAlive(j)) { TH.q.splice(i, 1); if (TH.jobs.get(j.id) === j) TH.jobs.delete(j.id); continue; } // 已离开视口且尚未开始：取消
+    // 视频解码器很重：限制同时数量，并且并发 > 1 时始终给图片 / 音频至少留一个槽位
+    if (j.kind === 'video' && (TH.vrun >= vcap || (TH.max > 1 && TH.vrun + 1 >= TH.max))) continue;
+    var sc = thumbScore(j, H) + j.seq * 1e-6;
+    if (sc < bs) { bs = sc; best = j; }
+  }
+  if (best) TH.q.splice(TH.q.indexOf(best), 1);
   return best;
 }
-/* M4A：moov 中的 covr 原子 */
-async function mp4Cover(rd, size) {
-  var off = 0;
-  for (var n = 0; n < 64 && off + 8 <= size; n++) {
-    var h = await rd(off, 16);
-    if (h.length < 8) break;
-    var sz = u32be(h, 0), hd = 8, type = latin(h, 4, 8);
-    if (sz === 1) { if (h.length < 16) break; sz = u32be(h, 8) * 4294967296 + u32be(h, 12); hd = 16; }
-    else if (sz === 0) sz = size - off;
-    if (sz < hd) break;
-    if (type === 'moov') {
-      if (sz > 32 * 1024 * 1024) return null;
-      var m = await rd(off, sz);
-      for (var i = 4; i + 28 < m.length; i++) {
-        if (m[i] === 0x63 && m[i + 1] === 0x6f && m[i + 2] === 0x76 && m[i + 3] === 0x72) {
-          var ds = u32be(m, i + 4);
-          if (ds > 16 && latin(m, i + 8, i + 12) === 'data') return m.subarray(i + 20, Math.min(m.length, i + 4 + ds));
-        }
-      }
-      return null;
-    }
-    off += sz;
+function thumbPump() {
+  thumbTune();
+  while (TH.run < TH.max) {
+    var j = thumbPick();
+    if (!j) break;
+    TH.run++;
+    if (j.kind === 'video') TH.vrun++;
+    j.state = 'run';
+    thumbRun(j);
+  }
+}
+async function thumbRun(j) {
+  var t0 = performance.now(), ac = new AbortController(), res = null, err = null;
+  j.ac = ac;
+  // 看门狗：即使底层任务不响应 abort，超时后也会释放并发槽位，队列不会永久卡住
+  var limit = j.kind === 'video' ? 35000 : 45000, tm;
+  var dog = new Promise(function (_, rej) { tm = setTimeout(function () { ac.abort(); rej(new Error('缩略图生成超时')); }, limit); });
+  try {
+    var src = j.local ? { file: j.file, size: j.file.size } : { url: fileURL(j.it.id), size: j.it.s };
+    res = await Promise.race([makeThumb(j.it.n, src, ac.signal, j.want), dog]);
+  } catch (e) { err = e; }
+  clearTimeout(tm);
+  TH.run--;
+  if (j.kind === 'video') TH.vrun--;
+  if (TH.jobs.get(j.id) === j) TH.jobs.delete(j.id);
+  var ms = performance.now() - t0, G = GPM.thumb, K = G.byKind[j.kind] || (G.byKind[j.kind] = { n: 0, ms: 0 });
+  if (res) {
+    G.jobs++; G.genMs += ms; K.n++; K.ms += ms;
+    thumbStore(j.it, res);
+    j.fis.forEach(function (f) { thumbApply(f, j.it); });
+  } else if (err && err.perm) {
+    G.perm++;
+    var now = Date.now();
+    tPut({ k: tk(j.it, 'm'), id: j.it.id, lvl: 'm', b: null, n: 1, exp: now + 14 * 864e5, z: 0, a: now, c: now });
+    thumbSet(j.it.id, null);
+  } else if (!j.cancelled) {
+    G.fail++; THUMB_FAIL[j.it.id] = 1; thumbPenalty(err); // 网络 / 超时等临时错误：本次访问不再重试，也不写缓存
+  }
+  thumbPump();
+}
+function thumbStore(it, res) {
+  var now = Date.now();
+  tPut({ k: tk(it, 'm'), id: it.id, lvl: 'm', b: res.m, z: res.m.size, a: now, c: now });
+  tPut({ k: tk(it, 's'), id: it.id, lvl: 's', u: res.u, b: null, z: (res.u || '').length, a: now, c: now });
+  if (res.l) tPut({ k: tk(it, 'l'), id: it.id, lvl: 'l', b: res.l, z: res.l.size, a: now, c: now });
+  thumbSet(it.id, res.m);
+  THUMB_TINY[it.id] = res.u;
+}
+function thumbEnqueue(fi, it, local, file) {
+  var job = { id: it.id, it: it, kind: ftype(it.n), fis: fi ? [fi] : [], state: 'q', ac: null, cancelled: false, local: !!local, file: file || null, want: null, seq: ++TH.seq };
+  TH.jobs.set(it.id, job);
+  TH.q.push(job);
+  thumbPump();
+}
+/** 进入“预取区”的条目：先查缓存，没有才排队（同一个文件只会有一个任务） */
+async function thumbShow(fi, it) {
+  if (!S.cfg.thumbs || !fi.isConnected) return;
+  var id = it.id, u = THUMB_URLS[id];
+  if (u !== undefined) { if (u) thumbApply(fi, it); return; }
+  if (THUMB_FAIL[id]) return;
+  var job = TH.jobs.get(id);
+  if (job) { if (job.fis.indexOf(fi) < 0) job.fis.push(fi); return; }
+  var rec = await thumbRead(it, 'm');
+  if (THUMB_URLS[id] === undefined && rec && rec.n) { thumbSet(id, null); GPM.thumb.hit++; return; } // 负缓存：确定没有缩略图，不再排队
+  if (THUMB_URLS[id] === undefined && rec && rec.b) { thumbSet(id, rec.b); GPM.thumb.hit++; }
+  u = THUMB_URLS[id];
+  if (u !== undefined) { if (u) thumbApply(fi, it); return; }
+  if (!fi.isConnected || fi._far === false) return; // 等待缓存读取期间已经滚走：不排队（回来时会再次触发）
+  job = TH.jobs.get(id);
+  if (job) { if (job.fis.indexOf(fi) < 0) job.fis.push(fi); return; }
+  GPM.thumb.miss++;
+  thumbEnqueue(fi, it, false, null);
+}
+function thumbLeave(fi) {
+  var it = fi._it, job = it && TH.jobs.get(it.id);
+  if (!job || job.state !== 'q' || job.local) return;
+  job.fis = job.fis.filter(function (f) { return f !== fi; });
+  if (!job.fis.length) { job.cancelled = true; TH.jobs.delete(job.id); } // 尚未开始、也没有人需要：取消
+}
+function thumbBindScroll() {
+  if (TH.scrollBound) return;
+  TH.scrollBound = true;
+  TH.lastY = window.scrollY || 0;
+  window.addEventListener('scroll', function () { var y = window.scrollY || 0; if (y !== TH.lastY) { TH.dir = y > TH.lastY ? 1 : -1; TH.lastY = y; } }, { passive: true });
+}
+/** 渲染文件列表后调用：只为进入可视区域附近的条目生成缩略图 */
+function thumbWatch(list) {
+  if (TH.io) TH.io.disconnect();
+  if (TH.near) TH.near.disconnect();
+  var keep = {};
+  list.forEach(function (x) { keep[x.it.id] = 1; });
+  // 目录切换：不在新列表里的任务全部放弃（排队中的移除，运行中的 abort）
+  TH.q = TH.q.filter(function (j) { if (j.local || keep[j.id]) return true; j.cancelled = true; TH.jobs.delete(j.id); return false; });
+  TH.jobs.forEach(function (j) { if (!j.local && j.state === 'run' && !keep[j.id]) { j.cancelled = true; try { j.ac.abort(); } catch (e) {} } });
+  if (!S.cfg.thumbs || !list.length) return;
+  tInit(); thumbBindScroll(); thumbTune();
+  thumbTinyBatch(list);
+  if (!window.IntersectionObserver) { list.forEach(function (x) { x.fi._it = x.it; x.fi._near = true; thumbShow(x.fi, x.it); }); return; }
+  // 两个观察器：near = 当前可见（最高优先级）；far = 可见区上下各 300px 的预取区
+  TH.near = new IntersectionObserver(function (es) { es.forEach(function (e) { e.target._near = e.isIntersecting; }); thumbPump(); }, { rootMargin: '0px' });
+  TH.io = new IntersectionObserver(function (es) {
+    es.forEach(function (e) {
+      var fi = e.target;
+      fi._far = e.isIntersecting;
+      if (e.isIntersecting) thumbShow(fi, fi._it); else thumbLeave(fi);
+    });
+  }, { rootMargin: '300px 0px 300px 0px' });
+  list.forEach(function (x) { x.fi._it = x.it; TH.near.observe(x.fi); TH.io.observe(x.fi); });
+}
+/** 上传完成后直接用本地文件生成缩略图，省去再次下载 */
+function thumbFromFile(id, name, file) {
+  if (!S.cfg.thumbs || !file || !file.size || !thumbable(name) || TH.jobs.has(id)) return;
+  thumbEnqueue(null, { id: id, n: name, s: file.size }, true, file);
+}
+
+/* ---------- 预览窗口使用的接口 ---------- */
+var BLOB_URLS = {};
+/** 取得已缓存的缩略图 blob: 地址（高清 256 优先，其次 128），没有则返回 null（不会触发下载） */
+async function thumbPeek(it) {
+  for (var i = 0, lv = ['l', 'm']; i < lv.length; i++) {
+    var rec = await thumbRead(it, lv[i]);
+    if (rec && rec.b) return { url: URL.createObjectURL(rec.b), lvl: lv[i] };
   }
   return null;
 }
-async function audioThumb(name, src) {
-  var ext = extOf(name), rd = rangeReader(src), size = src.file ? src.file.size : src.size, raw = null;
-  if (ext === 'mp3') raw = await id3Cover(rd);
-  else if (ext === 'flac') raw = await flacCover(rd);
-  else if (ext === 'm4a') raw = await mp4Cover(rd, size);
-  else throw perm('该音频格式不支持读取封面');
-  if (!raw || raw.length < 16) throw perm('没有封面');
-  var type = raw[0] === 0x89 ? 'image/png' : (raw[0] === 0x47 ? 'image/gif' : (raw[0] === 0x52 ? 'image/webp' : 'image/jpeg'));
-  var im = await loadImg(new Blob([raw], { type: type }));
-  return toThumb(im, im.naturalWidth, im.naturalHeight);
+/** 预览里的图片已经完整加载并解码：复用它生成 256px 高清缩略图，不再额外下载 */
+async function thumbFromElement(it, im) {
+  try {
+    if (!S.cfg.thumbs || !im.naturalWidth || im.naturalWidth * im.naturalHeight > Math.min(36e6, thumbMaxPixels())) return;
+    if (await thumbRead(it, 'l')) return;
+    var sw = im.naturalWidth, sh = im.naturalHeight, k = Math.max(256 / sw, 256 / sh), bmp = null, src = im;
+    if (k < 1 && typeof createImageBitmap === 'function') { try { bmp = await createImageBitmap(im, { resizeWidth: Math.round(sw * k), resizeHeight: Math.round(sh * k), resizeQuality: 'medium' }); src = bmp; sw = bmp.width; sh = bmp.height; } catch (e) { bmp = null; } }
+    var out = await makeLevels(src, sw, sh, { l: true });
+    if (bmp) bmp.close();
+    var hadM = await thumbRead(it, 'm');
+    if (!hadM) thumbStore(it, out);
+    else { var now = Date.now(); tPut({ k: tk(it, 'l'), id: it.id, lvl: 'l', b: out.l, z: out.l.size, a: now, c: now }); }
+  } catch (e) {}
 }
-function makeThumb(name, src) {
-  var t = ftype(name);
-  if (t === 'img') return imgThumb(name, src);
-  if (t === 'video') return videoThumb(src);
-  if (t === 'audio') return audioThumb(name, src);
-  return Promise.reject(perm('类型不支持'));
-}
-function thumbSet(id, blob) { THUMB_URLS[id] = blob ? URL.createObjectURL(blob) : ''; }
-function thumbApply(fi, it) {
-  var u = THUMB_URLS[it.id];
-  if (!u) return;
-  var im = el('img', { alt: '', draggable: 'false' });
-  im.onload = function () {
-    fi.innerHTML = ''; fi.classList.add('th'); fi.appendChild(im);
-    if (ftype(it.n) === 'video') fi.appendChild(el('span', { class: 'vb' }, icon('play')));
-  };
-  im.src = u;
-}
-async function thumbShow(fi, it) {
-  if (!S.cfg.thumbs || !fi.isConnected) return;
-  var u = THUMB_URLS[it.id];
-  if (u !== undefined) { if (u) thumbApply(fi, it); return; }
-  if (THUMB_FAIL[it.id]) return;
-  var rec = await tGet(it.id);
-  if (rec && 'b' in rec) { thumbSet(it.id, rec.b); thumbApply(fi, it); return; }
-  TH.q.push({ fi: fi, it: it });
-  thumbPump();
-}
-function thumbPump() {
-  while (TH.run < TH.max && TH.q.length) {
-    var j = TH.q.shift();
-    if (!j.fi.isConnected || !S.cfg.thumbs) continue;
-    TH.run++;
-    thumbWork(j).then(thumbDone, thumbDone);
-  }
-}
-function thumbDone() { TH.run--; thumbPump(); }
-async function thumbWork(j) {
-  var it = j.it, blob = null;
-  try { blob = await makeThumb(it.n, { url: fileURL(it.id), size: it.s }); }
-  catch (e) {
-    if (!e || !e.perm) { THUMB_FAIL[it.id] = 1; return; }
-  }
-  tPut(it.id, { b: blob || null, t: Date.now() });
-  thumbSet(it.id, blob);
-  thumbApply(j.fi, it);
-}
-/* 渲染文件列表后调用：只为进入可视区域的条目生成缩略图 */
-function thumbWatch(list) {
-  if (TH.io) TH.io.disconnect();
-  TH.q = [];
-  if (!S.cfg.thumbs || !list.length) return;
-  if (!window.IntersectionObserver) { list.forEach(function (x) { thumbShow(x.fi, x.it); }); return; }
-  if (!TH.io) TH.io = new IntersectionObserver(function (es) {
-    es.forEach(function (e) {
-      if (!e.isIntersecting) return;
-      TH.io.unobserve(e.target);
-      thumbShow(e.target, e.target._it);
-    });
-  }, { rootMargin: '200px' });
-  list.forEach(function (x) { x.fi._it = x.it; TH.io.observe(x.fi); });
-}
-/* 上传完成后直接用本地文件生成缩略图，省去再次下载 */
-function thumbFromFile(id, name, file) {
-  if (!S.cfg.thumbs || !file || !file.size || !thumbable(name)) return;
-  makeThumb(name, { file: file, size: file.size }).then(function (b) {
-    tPut(id, { b: b || null, t: Date.now() }); thumbSet(id, b);
-  }, function (e) { if (e && e.perm) tPut(id, { b: null, t: Date.now() }); });
+var FRAC = { f10: 0.1, f50: 0.5, f90: 0.9 };
+/** 视频预览帧（10% / 50% / 90%）：只在用户点“预览帧”时按顺序生成，每帧缓存到 IndexedDB */
+function videoFrames(it, onFrame) {
+  var ac = new AbortController(), keys = ['f10', 'f50', 'f90'];
+  (async function () {
+    for (var i = 0; i < keys.length && !ac.signal.aborted; i++) {
+      try {
+        var k = keys[i], rec = await thumbRead(it, k), blob = rec && rec.b;
+        if (!blob) {
+          var r = await videoThumb(it.n, { url: fileURL(it.id), size: it.s }, FRAC[k], ac.signal, { l: true });
+          blob = r.l;
+          var now = Date.now();
+          tPut({ k: tk(it, k), id: it.id, lvl: k, b: blob, z: blob.size, a: now, c: now });
+        }
+        if (!ac.signal.aborted) onFrame(k, FRAC[k], blob);
+      } catch (e) { if (ac.signal.aborted) return; }
+    }
+  })();
+  return function () { ac.abort(); };
 }
 /* ================= 预览 ================= */
-/* 音量：记住手动调整后的音量与静音状态（localStorage，仅当前设备） */
+/* 音量：记住手动调整后的音量与静音状态（localStorage，仅当前设备）。返回清理函数（移除监听器）。 */
 function rememberVolume(m) {
   var vol = parseFloat(ls('gp_volume'));
   if (vol >= 0 && vol <= 1) m.volume = vol;
   if (ls('gp_muted') === '1') m.muted = true;
-  m.addEventListener('volumechange', function () { ls('gp_volume', String(m.volume)); ls('gp_muted', m.muted ? '1' : '0'); });
+  function onv() { ls('gp_volume', String(m.volume)); ls('gp_muted', m.muted ? '1' : '0'); }
+  m.addEventListener('volumechange', onv);
+  return function () { m.removeEventListener('volumechange', onv); };
 }
-/* 预览缓存线程数（仅当前设备） */
-function previewThreads() {
+/**
+ * 媒体参数：按设备决定“分段大小 / 并发数 / SW 缓存上限”。
+ *   低内存手机 1MB·2·16MB；普通手机 2MB·3·32MB；普通电脑 2MB·4·48MB；高性能电脑 4MB·6·64MB。
+ * 省流量 / 2G·3G 网络降低并发；页面内存紧张（Chrome 可读 JS 堆）时降低缓存。分段只能是 1 / 2 / 4MB（需整除 GitHub 的 20MB 分片）。
+ * “设置 → 预览缓存线程数”仍然可以手动覆盖并发数。
+ */
+function mediaProfile() {
+  var m = devMem(), seg, conc, cap;
+  if (DEV.mobile) { if (m <= 2) { seg = 1; conc = 2; cap = 16; } else { seg = 2; conc = 3; cap = 32; } }
+  else if (m >= 8 && DEV.cores >= 8) { seg = 4; conc = 6; cap = 64; }
+  else { seg = 2; conc = 4; cap = 48; }
+  if (DEV.save || /(^|-)(2g|3g)$/.test(DEV.eff)) { conc = Math.min(conc, 2); seg = Math.min(seg, 2); }
+  if (memRatio() > 0.75) cap = Math.min(cap, 16);
   var n = parseInt(ls('gp_pthreads') || '', 10);
-  if (n >= 2 && n <= 8) return n;
-  return /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 3 : 5;
+  if (n >= 2 && n <= 8) conc = n;
+  return { seg: seg, conc: conc, cap: cap * 1048576 };
 }
-/* 音视频地址：Service Worker 已接管页面时附带 mt 参数，由它拆分成多线程分段下载并缓存 */
+function swCtl() { return navigator.serviceWorker && navigator.serviceWorker.controller; }
+function swPost(msg) { var c = swCtl(); if (c) { try { c.postMessage(msg); } catch (e) {} } }
+function swStats() { // 向 Service Worker 请求缓存统计（1.5 秒超时）
+  return new Promise(function (res) {
+    if (!swCtl()) { res(null); return; }
+    var tm = setTimeout(function () { navigator.serviceWorker.removeEventListener('message', on); res(null); }, 1500);
+    function on(ev) { if (ev.data && ev.data.t === 'stats') { clearTimeout(tm); navigator.serviceWorker.removeEventListener('message', on); res(ev.data.v); } }
+    navigator.serviceWorker.addEventListener('message', on);
+    swPost({ t: 'stats' });
+  });
+}
+/* 音视频地址：Service Worker 已接管页面时附带 mt / sg / cm 参数，由它拆分成与 GitHub 分片对齐的分段并发下载、缓存 */
 function mediaURL(id) {
   var u = fileURL(id);
-  return (navigator.serviceWorker && navigator.serviceWorker.controller) ? u + '&mt=' + previewThreads() : u;
+  if (!swCtl()) return u;
+  var p = mediaProfile();
+  return u + '&mt=' + p.conc + '&sg=' + p.seg + '&cm=' + Math.round(p.cap / 1048576);
+}
+/** 彻底释放一个 <audio> / <video>：暂停、清空 src（中断下载）、load() 释放解码器、移出 DOM，并通知 SW 放弃预读 */
+function releaseMedia(m, key) {
+  if (!m) return;
+  try { m.pause(); } catch (e) {}
+  try { m.removeAttribute('src'); m.removeAttribute('poster'); m.load(); } catch (e) {}
+  if (m.parentNode) m.parentNode.removeChild(m);
+  if (key) swPost({ t: 'release', k: key });
+}
+/* MP4 关键帧索引缓存（IndexedDB 的 kf 存储，轻量 JSON） */
+function kfGet(k) {
+  return tdb().then(function (db) {
+    if (!db || !db.objectStoreNames.contains('kf')) return null;
+    return new Promise(function (res) { try { var r = db.transaction('kf', 'readonly').objectStore('kf').get(k); r.onsuccess = function () { res(r.result || null); }; r.onerror = function () { res(null); }; } catch (e) { res(null); } });
+  });
+}
+function kfPut(k, v) { tdb().then(function (db) { try { if (db && db.objectStoreNames.contains('kf')) db.transaction('kf', 'readwrite').objectStore('kf').put(v, k); } catch (e) {} }); }
+function fmtDur(s) { s = Math.round(s); var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + ('0' + m).slice(-2) : m) + ':' + ('0' + x).slice(-2); }
+/** 分析 MP4 / MOV 的 moov：布局（是否 Fast Start）、编码、分辨率、关键帧索引。结果缓存，并把关键帧索引交给 SW 用于拖动预取。 */
+async function analyzeVideo(it, sig) {
+  if (!/^(mp4|m4v|mov)$/.test(extOf(it.n))) return null;
+  var ck = it.id + '|' + it.s + '|kf1', idx = await kfGet(ck);
+  if (!idx) {
+    var src = { url: mediaURL(it.id), size: it.s, sw: !!swCtl() }; // 走 SW 的分段缓存：moov 所在分段播放器已经下载过，直接命中
+    var r = await mp4Index(bufReader(src, sig), it.s);
+    idx = { layout: { brand: r.layout.brand, fastStart: r.layout.fastStart, moov: r.layout.moov, mdat: r.layout.mdat }, dur: r.dur, w: r.w, h: r.h, codec: r.codec, fps: r.fps, frag: r.frag, err: r.err || '', kf: r.kf.slice(0, 20000) };
+    if (!idx.err || idx.frag) kfPut(ck, idx);
+  }
+  if (idx.kf && idx.kf.length) swPost({ t: 'kf', k: fileURL(it.id), idx: idx.kf });
+  return idx;
+}
+function videoInfo(it, idx) {
+  var p = [extOf(it.n).toUpperCase()], advice = '';
+  if (idx.w) p.push(Math.round(idx.w) + '×' + Math.round(idx.h));
+  if (idx.codec) p.push(idx.codec);
+  if (idx.fps) p.push(idx.fps + ' fps');
+  if (idx.dur) p.push(fmtDur(idx.dur));
+  if (idx.kf && idx.kf.length) p.push('关键帧 ' + idx.kf.length);
+  if (idx.frag) p.push('分片 MP4');
+  else if (idx.layout && idx.layout.moov && !idx.layout.fastStart) {
+    p.push('moov 在文件末尾');
+    if (it.s > 50 * 1048576) advice = '建议上传前重排以加快起播（不重新编码）：ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4';
+  }
+  return { text: p.join(' · '), advice: advice };
 }
 function openPreview(item) {
   var list = S.items.filter(function (x) { return x.t === 'f' && PREV[ftype(x.n)]; });
@@ -3034,15 +4408,19 @@ function openPreview(item) {
   var pv = el('div', { class: 'pv' }, el('div', { class: 'pvh' }, title, dlBtn, el('button', { class: 'ib', title: '关闭', 'aria-label': '关闭', onclick: function () { m.close(); } }, icon('x'))), body);
   m.appendChild(pv);
   m.addEventListener('mousedown', function (e) { if (e.target === m) m.close(); });
-  var seq = 0;
+  var seq = 0, cleans = [];
+  /* 每次切换文件 / 关闭预览都会执行：移除监听器、释放播放器与 blob 地址、取消后台任务 */
+  function runCleans() { var c = cleans; cleans = []; c.forEach(function (f) { try { f(); } catch (e) {} }); }
+  function on(t, ev, fn, opt) { t.addEventListener(ev, fn, opt); cleans.push(function () { t.removeEventListener(ev, fn, opt); }); }
   function nav(d) { if (list.length < 2) return; show((idx + d + list.length) % list.length); }
   var prev = el('button', { class: 'nav l', 'aria-label': '上一个', onclick: function () { nav(-1); } }, icon('chev'));
   var next = el('button', { class: 'nav r', 'aria-label': '下一个', onclick: function () { nav(1); } }, icon('chev'));
   function onKey(e) { if (MASKS[MASKS.length - 1] !== m) return; if (e.key === 'ArrowLeft') nav(-1); else if (e.key === 'ArrowRight') nav(1); }
   document.addEventListener('keydown', onKey);
-  m.onclose = function () { document.removeEventListener('keydown', onKey); body.innerHTML = ''; };
+  m.onclose = function () { document.removeEventListener('keydown', onKey); runCleans(); body.innerHTML = ''; };
   function show(i) {
-    idx = i; var it = list[i], my = ++seq, typ = ftype(it.n);
+    runCleans(); // 先释放上一个文件的播放器 / 监听器 / 后台任务
+    idx = i; var it = list[i], my = ++seq, typ = ftype(it.n), key = fileURL(it.id);
     title.textContent = ''; title.appendChild(document.createTextNode(it.n)); title.appendChild(el('small', { text: fmtSize(it.s) + (list.length > 1 ? ' · ' + (i + 1) + ' / ' + list.length : '') }));
     dlBtn.onclick = function () { download(fileURL(it.id, true)); };
     body.innerHTML = '';
@@ -3051,21 +4429,81 @@ function openPreview(item) {
     if (list.length > 1) { body.appendChild(prev); body.appendChild(next); }
     function ready() { if (my !== seq) return; spin.remove(); wrap.classList.add('in'); }
     function fail(msg) { if (my !== seq) return; spin.remove(); wrap.innerHTML = ''; wrap.className = 'pvc info in'; wrap.appendChild(el('p', { text: msg || '无法预览此文件' })); wrap.appendChild(el('button', { class: 'btn pri', style: 'margin-top:12px', onclick: function () { download(fileURL(it.id, true)); } }, icon('download'), '下载文件')); }
+    /** 缓存里的缩略图（如果有）作为封面 / 占位；不触发任何下载 */
+    function peek(cb) { thumbPeek(it).then(function (pk) { if (!pk) return; if (my !== seq) { URL.revokeObjectURL(pk.url); return; } cleans.push(function () { URL.revokeObjectURL(pk.url); }); cb(pk.url); }).catch(function () {}); }
     var url = fileURL(it.id);
+    gpMark('pv:open');
     if (typ === 'img') {
       body.appendChild(spin);
-      var im = el('img', { alt: it.n }); im.onload = ready; im.onerror = function () { fail('图片加载失败'); }; im.src = url; wrap.appendChild(im);
+      var im = el('img', { alt: it.n });
+      peek(function (u) { if (!im.complete || !im.naturalWidth) { var ph = el('img', { class: 'ph', alt: '', src: u }); wrap.insertBefore(ph, im); im._ph = ph; } }); // 先显示缓存的缩略图，原图加载完成后替换
+      im.onload = function () {
+        if (im._ph) im._ph.remove();
+        ready();
+        thumbFromElement(it, im); // 只在预览真正打开时，用已经解码的原图生成 256px 高清缩略图（不额外下载）
+      };
+      im.onerror = function () { fail('图片加载失败'); };
+      im.src = url; wrap.appendChild(im);
+      cleans.push(function () { im.onload = im.onerror = null; im.removeAttribute('src'); }); // 快速切换时中断尚未完成的大图下载
     } else if (typ === 'video') {
-      var vd = el('video', { controls: true, playsinline: true, preload: 'auto' });
-      rememberVolume(vd);
-      vd.onerror = function () { if (my !== seq) return; if (vd.src.indexOf('&mt=') > 0) { vd.src = url; vd.load(); } else fail('浏览器无法播放此视频格式，请下载后观看'); };
+      // preload=metadata：打开预览只读取元数据，用户点击播放后才开始读取媒体数据并初始化解码器
+      var vd = el('video', { controls: true, playsinline: true, preload: 'metadata' });
+      cleans.push(rememberVolume(vd));
+      var t0 = performance.now(), seekAt = 0, played = 0, firstFrame = false;
+      var md = GPM.media; md.init = md.init || []; md.first = md.first || []; md.play = md.play || []; md.seek = md.seek || [];
+      on(vd, 'error', function () { if (my !== seq) return; if (vd.src.indexOf('&mt=') > 0) { vd.src = url; vd.load(); } else fail('浏览器无法播放此视频格式，请下载后观看'); });
+      on(vd, 'loadedmetadata', function () { md.init.push(Math.round(performance.now() - t0)); });
+      on(vd, 'loadeddata', function () { if (!firstFrame) { firstFrame = true; md.first.push(Math.round(performance.now() - t0)); } });
+      on(vd, 'play', function () { if (!played) played = performance.now(); });
+      on(vd, 'playing', function () { if (played) { md.play.push(Math.round(performance.now() - played)); played = -1; } if (seekAt) { md.seek.push(Math.round(performance.now() - seekAt)); seekAt = 0; } });
+      on(vd, 'canplay', function () { if (seekAt && vd.readyState >= 3 && vd.paused) { md.seek.push(Math.round(performance.now() - seekAt)); seekAt = 0; } });
+      on(vd, 'seeking', function () { seekAt = performance.now(); swPost({ t: 'seek', k: key, time: vd.currentTime }); }); // 提前告诉 SW：放弃旧位置的预读，必要时预取目标关键帧
+      peek(function (u) { if (!vd.currentTime && vd.readyState < 2) vd.poster = u; });
       vd.src = mediaURL(it.id); wrap.appendChild(vd); requestAnimationFrame(ready);
+      cleans.push(function () { releaseMedia(vd, key); });
+      // 容器分析（布局 / 编码 / 关键帧索引）：元数据就绪、浏览器空闲时进行一次，结果缓存
+      var aac = new AbortController(), chip = null, frames = null;
+      cleans.push(function () { aac.abort(); });
+      on(vd, 'loadedmetadata', function () {
+        var go = function () {
+          if (my !== seq || aac.signal.aborted) return;
+          analyzeVideo(it, aac.signal).then(function (r) {
+            if (!r || my !== seq) return;
+            var inf = videoInfo(it, r);
+            chip = el('div', { class: 'pvi' }, el('span', { text: inf.text }), inf.advice ? el('small', { text: inf.advice }) : null);
+            body.appendChild(chip);
+            if (r.codec && /^avc1\./.test(r.codec) && navigator.mediaCapabilities) {
+              navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: 'video/mp4; codecs="' + r.codec + '"', width: Math.round(r.w) || 1280, height: Math.round(r.h) || 720, bitrate: 2e6, framerate: r.fps || 30 } })
+                .then(function (c) { if (!c.supported && chip) chip.appendChild(el('small', { text: '当前浏览器可能无法解码此编码' })); }).catch(function () {});
+            }
+          }).catch(function () {});
+        };
+        if (window.requestIdleCallback) requestIdleCallback(go, { timeout: 3000 }); else setTimeout(go, 800);
+      }, { once: true });
+      // 预览帧（10% / 50% / 90%）：只在用户点击后才生成
+      var fbox = el('div', { class: 'pvf' });
+      var fbtn = el('button', { class: 'btn', text: '预览帧', title: '生成 10% / 50% / 90% 位置的预览帧，点击可跳转' });
+      fbtn.onclick = function () {
+        fbtn.disabled = true; fbtn.textContent = '生成中…';
+        frames = videoFrames(it, function (k, frac, blob) {
+          var u = URL.createObjectURL(blob); cleans.push(function () { URL.revokeObjectURL(u); });
+          fbox.appendChild(el('img', { src: u, alt: Math.round(frac * 100) + '%', title: '跳转到 ' + Math.round(frac * 100) + '%', onclick: function () { if (isFinite(vd.duration)) vd.currentTime = vd.duration * frac; } }));
+          fbtn.remove();
+        });
+        cleans.push(function () { if (frames) frames(); });
+      };
+      fbox.appendChild(fbtn); body.appendChild(fbox);
     } else if (typ === 'audio') {
-      wrap.className = 'pvc info'; wrap.appendChild(el('span', { class: 'fi t-audio' }, icon('music'))); wrap.appendChild(el('p', { text: it.n }));
-      var ad = el('audio', { controls: true, preload: 'auto', style: 'width:min(420px,86%);margin-top:14px' });
-      rememberVolume(ad);
-      ad.onerror = function () { if (my !== seq) return; if (ad.src.indexOf('&mt=') > 0) { ad.src = url; ad.load(); } else fail('浏览器无法播放此音频格式，请下载后收听'); };
+      wrap.className = 'pvc info';
+      var cov = el('span', { class: 'fi t-audio' }, icon('music'));
+      wrap.appendChild(cov); wrap.appendChild(el('p', { text: it.n }));
+      peek(function (u) { cov.innerHTML = ''; cov.classList.add('th'); cov.appendChild(el('img', { src: u, alt: '' })); }); // 缓存里有内嵌封面就显示
+      var ad = el('audio', { controls: true, preload: 'metadata', style: 'width:min(420px,86%);margin-top:14px' });
+      cleans.push(rememberVolume(ad));
+      on(ad, 'error', function () { if (my !== seq) return; if (ad.src.indexOf('&mt=') > 0) { ad.src = url; ad.load(); } else fail('浏览器无法播放此音频格式，请下载后收听'); });
+      on(ad, 'seeking', function () { swPost({ t: 'seek', k: key, time: ad.currentTime }); });
       ad.src = mediaURL(it.id); wrap.appendChild(ad); requestAnimationFrame(ready);
+      cleans.push(function () { releaseMedia(ad, key); });
     } else if (typ === 'pdf') {
       wrap.appendChild(el('iframe', { src: url, title: it.n })); requestAnimationFrame(ready);
     } else if (typ === 'office') {
@@ -3097,6 +4535,22 @@ function openPreview(item) {
     }
   }
   show(idx);
+}
+/** 设置页“性能诊断”：汇总本机缩略图 / 播放器 / Service Worker / Worker 的统计（只有实际发生过的操作才有数据） */
+async function gpDiag() {
+  var G = GPM.thumb, M = GPM.media, L = [];
+  var avg = function (a) { return a && a.length ? Math.round(a.reduce(function (x, y) { return x + y; }, 0) / a.length) : null; };
+  var us = await tUsage(), sw = await swStats(), ws = null;
+  try { var r = await fetch('/api/media-stats', { credentials: 'same-origin' }); if (r.ok) ws = await r.json(); } catch (e) {}
+  L.push('【设备】内存 ' + (DEV.mem || '未知') + 'GB · CPU ' + DEV.cores + ' 核 · ' + (DEV.mobile ? '手机' : '电脑') + ' · 缩略图并发 ' + TH.max + '/' + (TH.base || thumbBaseConc()) + ' · 媒体参数 ' + JSON.stringify(mediaProfile()));
+  L.push('【缩略图】生成 ' + G.jobs + ' 张，平均 ' + (G.jobs ? Math.round(G.genMs / G.jobs) : '-') + ' ms；解码平均 ' + (G.decodeN ? Math.round(G.decodeMs / G.decodeN) : '-') + ' ms；缓存命中 ' + G.hit + ' · 32px 预览命中 ' + G.tinyHit + ' · 未命中 ' + G.miss + ' · 无缩略图 ' + G.perm + ' · 失败 ' + G.fail + '；下载 ' + (G.netBytes / 1048576).toFixed(1) + ' MB');
+  Object.keys(G.byKind).forEach(function (k) { L.push('    ' + k + '：' + G.byKind[k].n + ' 张，平均 ' + Math.round(G.byKind[k].ms / G.byKind[k].n) + ' ms'); });
+  L.push('【缩略图缓存】' + us.count + ' 条 · ' + (us.bytes / 1048576).toFixed(1) + ' / ' + (THUMB_CAP / 1048576) + ' MB');
+  L.push('【播放器】初始化(元数据) ' + (avg(M.init) == null ? '-' : avg(M.init) + ' ms') + ' · 首帧 ' + (avg(M.first) == null ? '-' : avg(M.first) + ' ms') + ' · 点击播放→开始 ' + (avg(M.play) == null ? '-' : avg(M.play) + ' ms') + ' · 拖动→恢复 ' + (avg(M.seek) == null ? '-' : avg(M.seek) + ' ms（' + M.seek.length + ' 次）'));
+  if (sw) L.push('【Service Worker】分段下载 ' + sw.st.seg + ' 个（' + (sw.st.segBytes / 1048576).toFixed(1) + ' MB）· 内存命中率 ' + (sw.hitRate * 100).toFixed(0) + '% · 放弃的预读 ' + sw.st.aborted + ' · 拖动 ' + sw.st.seeks + ' · 淘汰 ' + sw.st.evict + ' · 缓存 ' + (sw.bytes / 1048576).toFixed(1) + '/' + (sw.cap / 1048576) + ' MB · 当前并发 ' + sw.conc + ' · 分段均速 ' + sw.kbps + ' KB/s · Worker 命中 ' + sw.st.workerHit + '/' + (sw.st.workerHit + sw.st.workerMiss));
+  else L.push('【Service Worker】未接管本页面（刷新一次后生效）');
+  if (ws) L.push('【Worker 实例】GitHub API 请求 ' + ws.api + '（其中读分片 ' + ws.up + '）· 上游读取 ' + (ws.upBytes / 1048576).toFixed(1) + ' MB · 块缓存命中率 ' + (ws.l1HitRate * 100).toFixed(0) + '% · 合并请求 ' + ws.l1Join + ' · 取消 ' + ws.aborted + ' · 缓存 ' + (ws.l1Bytes / 1048576).toFixed(1) + '/' + (ws.l1Max / 1048576) + ' MB · Cache API ' + (ws.l2Enabled ? '可用（命中 ' + ws.l2Hit + '）' : '不可用（workers.dev 域名下为正常现象）') + ' · 上游 Range ' + ws.upRange + ' 次 / 回退整片 ' + ws.upFull + ' 次（仅统计当前 Worker 实例，不同实例各自计数）');
+  return L.join('\n');
 }
 /* ================= 设置 ================= */
 function toggleSwitch(on, cb) {
@@ -3239,6 +4693,15 @@ async function openSettings() {
     if (S.ready && UI.rows && S.items.length) renderList(false);
     toast('已清除本设备上的缩略图缓存', 'ok');
   } }, icon('trash'), '清除');
+  var cacheRow = row('缩略图缓存', '缩略图保存在本设备浏览器中（上限 ' + (THUMB_CAP / 1048576) + ' MB，按最近使用淘汰）；清除后会在需要时重新生成', cacheBtn, '缩略图 缓存 清除 清理');
+  tUsage().then(function (u) { var sm = cacheRow.querySelector('small'); if (sm) sm.textContent = '已使用 ' + (u.bytes / 1048576).toFixed(1) + ' MB / ' + (THUMB_CAP / 1048576) + ' MB（' + u.count + ' 项，按最近使用淘汰）；清除后会在需要时重新生成'; });
+  var diagBtn = el('button', { class: 'btn', onclick: async function () {
+    var pre = el('pre', { style: 'white-space:pre-wrap;word-break:break-all;font:12px/1.7 ui-monospace,Menlo,Consolas,monospace;max-height:55vh;overflow:auto;margin:0', text: '统计中…' });
+    var p = dialog({ title: '性能诊断', body: pre, ok: '关闭', single: true, wide: true });
+    pre.textContent = await gpDiag().catch(function (e) { return '读取失败：' + e.message; });
+    await p;
+  } }, '查看');
+  var diagRow = row('性能诊断', '缩略图耗时与命中率、播放器首帧 / 拖动耗时、媒体缓存命中率、Worker 上游读取量（仅统计本次访问）', diagBtn, '性能 诊断 统计 命中率 缓存 内存 耗时');
   var sections = [
     sec(0, '站点',
       row('网站标题', '只显示在浏览器标签页', el('div', { class: 'acts' }, titleInp, el('button', { class: 'btn pri', onclick: saveTitle, text: '保存' })), '标题 浏览器 标签页 title tab'),
@@ -3255,7 +4718,7 @@ async function openSettings() {
     sec(4, '存储',
       row('GitHub 仓库', null, repoEl, '仓库 github repo'),
       row('已存储', null, statEl, '容量 用量 文件 大小'),
-      row('缩略图缓存', '缩略图保存在本设备浏览器中；清除后会在需要时重新生成', cacheBtn, '缩略图 缓存 清除 清理')),
+      cacheRow, diagRow),
     sec(5, '账户', row('退出登录', '退出后需要重新输入密码', el('button', { class: 'btn', onclick: async function () { await fetch('/api/logout', { method: 'POST' }); close(); showLogin(); } }, icon('logout'), '退出'), '退出 登出 密码 logout'))
   ];
   var head = el('div', { class: 'sh' }, el('button', { class: 'ib', 'aria-label': '返回', onclick: close }, icon('chev')), el('h2', { text: '设置' }),
