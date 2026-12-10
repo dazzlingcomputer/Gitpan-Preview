@@ -1,6 +1,6 @@
 {
   "name": "gitpan-preview",
-  "version": "0.1.4b",
+  "version": "0.1.5(b2)",
   "private": true,
   "description": "以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上",
   "scripts": {

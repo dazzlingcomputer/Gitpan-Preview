@@ -1,7 +1,7 @@
 # Gitpan
 
 
-> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.4b**（自定义媒体播放器：MSE + WebCodecs 混合引擎）
+> 把 **GitHub 私有仓库** 当作网盘：部署在 **Cloudflare Workers** 上，界面类似 Alist，支持大文件分片上传、在线预览、文件分享、文件夹打包下载。当前版本：**0.1.5(b2)**
 
 
 ## 功能
@@ -301,7 +301,7 @@ npx wrangler deploy
 
 ```
 gitpan/
-├── worker.js          完整的 Worker（0.1.4b 由 scripts/build-worker.mjs 生成）（后端 API + 前端页面 + Service Worker 脚本，单文件，可直接粘贴到控制台）
+├── worker.js          完整的 Worker（0.1.5(b2) 由 scripts/build-worker.mjs 生成）（后端 API + 前端页面 + Service Worker 脚本，单文件，可直接粘贴到控制台）
 ├── wrangler.toml      wrangler 配置
 ├── package.json
 ├── tests/             自动化测试：npm test（Node 单元 / 集成测试无需额外依赖；真实浏览器测试需要 playwright-core）
@@ -342,6 +342,22 @@ gitpan/
 
 
 ## 更新日志
+
+### 0.1.5(b2)
+
+**播放稳定性修复：MSE 初始化、WebCodecs 缓冲 / 卡顿、竖屏旋转、手机音频、502**（详见 `0.1.5播放问题分析与修复.md`）
+
+* **MSE 初始化报 “reached the limit of SourceBuffer objects”**：旧版是“添加一条轨道 → 立刻追加它的初始化段 → 再添加下一条轨道”，Chromium 在第一条轨道的初始化段处理完成后就不再允许添加 SourceBuffer。现在先添加全部 SourceBuffer，再依次追加初始化段；`QuotaExceededError` / `InvalidStateError` 归类为 `sourcebuffer-error`，可自动回退到 WebCodecs。
+* **竖屏视频被强制横屏**：Demuxer 现在读取 `tkhd` 变换矩阵并计算旋转角度；WebCodecs 渲染按角度旋转并交换宽高；MSE 重封装的初始化段保留原矩阵（以前写死单位矩阵）。90 / 180 / 270 均已验证。
+* **WebCodecs 频繁缓冲（越高清越严重）**：
+  * 读取改为“并行预读队列”：3 路并发（手机 2 路）、每批约 4MB、按码率和内存预算前瞻最多 8 秒，不再是“读 6–8 帧 → 解码 → 再读”的串行流程（旧版解码窗口只有 12 帧，约 0.4 秒）。
+  * 卡顿时钟回退到最后一次呈现帧的时间戳（旧版在判定卡顿的 350ms 里时钟继续前进，每次卡顿都会白白丢掉好几帧已解码的画面（你的诊断数据里平均每次约 6 帧），音频也跟着错位）；恢复前必须攒够缓冲（1 秒起，每卡一次增加 0.5 秒，最多 4 秒），起播前先攒 0.8 秒，避免“播 2 帧就又卡”。
+  * 判定卡顿的延迟 350ms → 150ms；优先 `hardwareAcceleration: prefer-hardware`（不支持时回退）；Canvas 最长边限制 2560。
+* **手机无法用 WebCodecs（AudioDecoder `Decoding error`）**：音频解码出错不再是致命错误——AAC 先自动改用 ADTS 封装重试（与 ffmpeg 的 ADTS 输出逐字节一致），仍失败则静音继续播放画面并给出提示；手机端缩小帧窗口和预读内存。
+* **MSE 后端（默认）**：新增低优先级前瞻预读（后续约 4 秒 / 最多 12MB 的数据提前并行进缓存），不再是“读 ≤2MB → 追加 → 再读”的串行节奏。
+* **加载器**：并发 4 → 6（手机 4）、单次上游请求最多 4 个 1MB 块、重试 3 → 5 次（退避上限 6 秒）、遇到 5xx / 429 自动降并发，连续成功后恢复；块缓存上限 64MB → 96MB（手机 48MB）。
+* **Worker**：响应头发出前遇到上游瞬时失败（5xx / 429 / 非预期异常）先在 Worker 内重试一次；非预期异常改为 503 + `Retry-After`，并保留真实的异常名和信息（性能诊断里会出现 `internal:<异常名>` 计数，不再只有笼统的 `preflight-internal`）。
+* **默认后端仍为 MSE**：WebCodecs 保持“可选 / 兜底”。
 
 ### 0.1.4b
 
