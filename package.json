@@ -1,17 +1,15 @@
 {
   "name": "gitpan-preview",
-  "version": "0.1.5(b2)",
+  "version": "0.1.6-b1",
+  "type": "module",
   "private": true,
-  "description": "以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上",
+  "description": "以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上（Gitpan Preview 0.1.6(b1)）",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "test": "bash tests/run-all.sh",
-    "check": "node tests/check-syntax.mjs",
-    "samples": "bash tests/make-samples.sh big",
-    "test:e2e": "node --test --test-timeout=240000 tests/e2e/browser.test.mjs"
+    "build:worker": "node scripts/build-worker.mjs",
+    "dev": "npm run build:worker && wrangler dev",
+    "deploy": "npm run build:worker && wrangler deploy",
+    "test": "npm run build:worker && node --test --test-timeout=120000 tests/*.test.mjs",
+    "test:e2e": "echo 'e2e 需要真实浏览器与样本视频，见 docs/TEST-REPORT.md'"
   },
-  "devDependencies": {
-    "wrangler": "^4.0.0"
-  }
+  "devDependencies": { "wrangler": "^4.0.0", "esbuild": "^0.25.0", "qrcode-generator": "^2.0.0" }
 }
