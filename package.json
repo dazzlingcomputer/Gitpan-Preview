@@ -1,0 +1,20 @@
+{
+  "name": "gitpan-preview",
+  "version": "2.0.0-pre.3",
+  "private": true,
+  "description": "以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "bash tests/run-all.sh",
+    "check": "node tests/check-syntax.mjs",
+    "samples": "bash tests/make-samples.sh big",
+    "test:e2e": "node --test --test-timeout=240000 tests/e2e/browser.test.mjs",
+    "build": "node scripts/build-worker.mjs",
+    "build:check": "node scripts/build-worker.mjs --check"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0",
+    "terser": "^5.31.0"
+  }
+}

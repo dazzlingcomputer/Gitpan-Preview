@@ -1,0 +1,5 @@
+{
+ "version": "2.0.0(pre_release_3)",
+ "playerComment": "/** 自定义播放器（MSE + WebCodecs）：由 scripts/build-worker.mjs 从 src/player 打包生成，不含任何密钥 */",
+ "tail": ""
+}

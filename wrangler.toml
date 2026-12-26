@@ -1,0 +1,31 @@
+name = "gitpan-preview"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+workers_dev = true
+
+# 2.0.0：每天清理回收站中过期的文件（手动粘贴部署时，可在控制台 Triggers → Cron Triggers 中添加）
+[triggers]
+crons = ["17 3 * * *"]
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issue_detection]
+enabled = true
+
+# 非敏感变量可以写在这里（也可以改在控制台里设置）。
+# PASSWORD 和 TOKEN 属于敏感信息，请不要写进文件，使用：
+#   npx wrangler secret put PASSWORD
+#   npx wrangler secret put TOKEN
+[vars]
+# NAME = "你的GitHub用户名"
+# REPO = "gitpan-storage"
+# BRANCH = "main"   # 可选；不填则使用仓库默认分支
