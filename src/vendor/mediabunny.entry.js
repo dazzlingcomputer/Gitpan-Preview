@@ -1,0 +1,2 @@
+import { Input, CustomSource, MATROSKA, WEBM, MPEG_TS, MP4, QTFF, EncodedPacketSink, Output, Mp4OutputFormat, WebMOutputFormat, StreamTarget, EncodedVideoPacketSource, EncodedAudioPacketSource } from 'mediabunny';
+window.GPMediaLib = { Input, CustomSource, MATROSKA, WEBM, MPEG_TS, MP4, QTFF, EncodedPacketSink, Output, Mp4OutputFormat, WebMOutputFormat, StreamTarget, EncodedVideoPacketSource, EncodedAudioPacketSource };

@@ -1,0 +1,6 @@
+# 本地开发：复制为 .dev.vars 并填写（该文件已被 .gitignore 忽略）
+PASSWORD=change-me
+NAME=your-github-name
+REPO=gitpan-storage
+TOKEN=github_pat_xxxxxxxx
+# BRANCH=main

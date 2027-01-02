@@ -1,0 +1,19 @@
+{
+  "name": "gitpan",
+  "version": "2.1.0(pre_release_1)",
+  "private": true,
+  "description": "以 GitHub 私有仓库作为存储的网盘，运行在 Cloudflare Workers 上",
+  "license": "MIT",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "build": "node scripts/build-worker.mjs",
+    "build:check": "node scripts/build-worker.mjs --check"
+  },
+  "devDependencies": {
+    "7z-wasm": "1.2.0",
+    "fflate": "^0.8.4",
+    "terser": "^5.31.0",
+    "wrangler": "^4.0.0"
+  }
+}

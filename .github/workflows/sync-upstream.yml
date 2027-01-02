@@ -1,0 +1,50 @@
+# Fork 自动跟随上游：每天检查一次 dazzlingcomputer/gitpan，有新提交就合并到本 Fork 的默认分支。
+# 只在 Fork 出来的仓库里运行；使用 GitHub 的“Sync fork”接口，只做合并，绝不强制覆盖你的改动。
+#
+# 首次使用：Fork 后到仓库的 Actions 页面启用工作流（GitHub 默认禁用 Fork 中的定时任务）。
+# 可选：当上游修改了 .github/workflows 下的文件时，默认的 GITHUB_TOKEN 无权合并。
+#       新建一个带 Contents 和 Workflows 写权限的 Token，存为仓库 Secret：SYNC_TOKEN。
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '23 18 * * *' # 每天 UTC 18:23（北京时间 02:23）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'dazzlingcomputer/gitpan'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # GitHub 会停用 60 天无活动仓库的定时任务；每次运行时重新启用一次以重置计时
+      - name: 保持定时任务启用
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-upstream.yml/enable" || true
+
+      - name: 同步上游
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          info=$(gh api "repos/$GITHUB_REPOSITORY" --jq '[.fork, .default_branch] | @tsv')
+          read -r fork branch <<< "$info"
+          if [ "$fork" != "true" ]; then
+            echo "::notice::当前仓库不是 Fork，无需同步。"
+            exit 0
+          fi
+          if ! out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch="$branch" 2>&1); then
+            echo "$out"
+            echo "::error::自动同步失败。常见原因：①与你的改动冲突——请在仓库首页点 Sync fork 手动处理；②上游修改了工作流文件——请配置 SYNC_TOKEN（见本文件开头说明）。"
+            exit 1
+          fi
+          echo "$out"
